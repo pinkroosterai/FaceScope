@@ -1,0 +1,352 @@
+"""Integration and negative tests for Phase 3 MKV source inspection."""
+
+from __future__ import annotations
+
+import hashlib
+import subprocess
+from fractions import Fraction
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from facescope import (
+    GridSpec,
+    InspectionError,
+    inspect_mkv_source,
+    preflight_inspection_capabilities,
+)
+
+
+def _run_ffmpeg(*args: str) -> None:
+    proc = subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg failed: {proc.stderr}")
+
+
+def test_preflight_inspection_succeeds() -> None:
+    path = preflight_inspection_capabilities()
+    assert Path(path).name == "ffprobe"
+
+
+def test_fractional_cfr_anamorphic_offset_with_streams_and_chapters(tmp_path: Path) -> None:
+    mkv = tmp_path / "anamorphic_offset.mkv"
+    srt = tmp_path / "subs.srt"
+    srt.write_text("1\n00:00:01,500 --> 00:00:01,900\nHello FaceScope\n", encoding="utf-8")
+    meta = tmp_path / "chapters.txt"
+    meta.write_text(
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1500\nEND=1900\ntitle=Intro\n",
+        encoding="utf-8",
+    )
+
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x240:rate=24000/1001:duration=0.4",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.4",
+        "-i",
+        str(srt),
+        "-i",
+        str(meta),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-map",
+        "2:s:0",
+        "-map_metadata",
+        "3",
+        "-vf",
+        "setsar=10/11,format=yuv420p",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-color_range",
+        "tv",
+        "-c:v",
+        "libx264",
+        "-c:a",
+        "aac",
+        "-c:s",
+        "srt",
+        "-metadata:s:a:0",
+        "language=eng",
+        "-metadata:s:s:0",
+        "language=eng",
+        "-output_ts_offset",
+        "1.5",
+        str(mkv),
+    )
+
+    before_sha = hashlib.sha256(mkv.read_bytes()).hexdigest()
+    inspected = inspect_mkv_source(mkv)
+    after_sha = hashlib.sha256(mkv.read_bytes()).hexdigest()
+    assert before_sha == after_sha
+
+    assert inspected.stream_identity.stream_index == 0
+    assert inspected.stream_identity.codec_name == "h264"
+    assert inspected.source_geometry.stored_width == 320
+    assert inspected.source_geometry.stored_height == 240
+    assert inspected.source_geometry.sar == Fraction(10, 11)
+    assert inspected.source_geometry.grid == GridSpec(x_step=2, y_step=2)
+    assert inspected.source_geometry.frame_count == 10
+    assert inspected.frame_rate == Fraction(24000, 1001)
+    assert inspected.video_start_time == Fraction(3, 2)
+    assert len(inspected.frame_pts_times) == 10
+    assert inspected.frame_pts_times == tuple(sorted(inspected.frame_pts_times))
+
+    assert inspected.color.color_primaries == "bt709"
+    assert inspected.color.color_transfer == "bt709"
+    assert inspected.color.color_space == "bt709"
+    assert inspected.color.color_range == "tv"
+
+    kinds = [s.codec_type for s in inspected.streams]
+    assert kinds == ["video", "audio", "subtitle"]
+    assert inspected.streams[1].language == "eng"
+    assert len(inspected.chapters) == 1
+    assert inspected.chapters[0].title == "Intro"
+
+
+def test_vfr_counterexample_rejected(tmp_path: Path) -> None:
+    # Build two short clips at different rates (10fps and 30fps) concatenated in VFR MKV
+    seg1 = tmp_path / "seg1.mkv"
+    seg2 = tmp_path / "seg2.mkv"
+    vfr = tmp_path / "vfr.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=10:duration=0.4",
+        "-c:v",
+        "libx264",
+        str(seg1),
+    )
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=30:duration=0.4",
+        "-c:v",
+        "libx264",
+        str(seg2),
+    )
+    concat_list = tmp_path / "concat.txt"
+    concat_list.write_text(f"file '{seg1}'\nfile '{seg2}'\n", encoding="utf-8")
+    _run_ffmpeg("-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(vfr))
+
+    with pytest.raises(InspectionError, match="Variable frame rate"):
+        inspect_mkv_source(vfr)
+
+
+def test_rotated_video_rejected(tmp_path: Path) -> None:
+    base = tmp_path / "base.mkv"
+    rotated = tmp_path / "rotated.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=25:duration=0.2",
+        "-c:v",
+        "libx264",
+        str(base),
+    )
+    _run_ffmpeg(
+        "-display_rotation:v:0",
+        "90",
+        "-i",
+        str(base),
+        "-c",
+        "copy",
+        str(rotated),
+    )
+    with pytest.raises(InspectionError, match="Rotated"):
+        inspect_mkv_source(rotated)
+
+
+def test_interlaced_video_rejected(tmp_path: Path) -> None:
+    interlaced = tmp_path / "interlaced.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=50:duration=0.2",
+        "-vf",
+        "tinterlace=mode=interleave_top",
+        "-flags",
+        "+ildct+ilme",
+        "-c:v",
+        "libx264",
+        str(interlaced),
+    )
+    with pytest.raises(InspectionError, match=r"[Ii]nterlaced"):
+        inspect_mkv_source(interlaced)
+
+
+def test_hdr_video_rejected(tmp_path: Path) -> None:
+    hdr = tmp_path / "hdr.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=25:duration=0.2",
+        "-vf",
+        "format=yuv420p10le",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "smpte2084",
+        "-colorspace",
+        "bt2020nc",
+        "-c:v",
+        "libx264",
+        str(hdr),
+    )
+    with pytest.raises(InspectionError, match=r"HDR|SDR"):
+        inspect_mkv_source(hdr)
+
+
+def test_multiple_video_streams_rejected(tmp_path: Path) -> None:
+    multi = tmp_path / "multi_video.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=25:duration=0.2",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=25:duration=0.2",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:v:0",
+        "-c:v",
+        "libx264",
+        str(multi),
+    )
+    with pytest.raises(InspectionError, match="video streams"):
+        inspect_mkv_source(multi)
+
+
+def test_non_mkv_and_malformed_rejected(tmp_path: Path) -> None:
+    mp4 = tmp_path / "clip.mp4"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=25:duration=0.2",
+        "-c:v",
+        "libx264",
+        str(mp4),
+    )
+    with pytest.raises(InspectionError, match="Matroska"):
+        inspect_mkv_source(mp4)
+
+    corrupt = tmp_path / "corrupt.mkv"
+    corrupt.write_bytes(b"not-a-valid-matroska-stream")
+    with pytest.raises(InspectionError):
+        inspect_mkv_source(corrupt)
+
+
+def test_ambiguous_missing_sar_and_conflicting_metadata_rejected(tmp_path: Path) -> None:
+    valid_mkv = tmp_path / "valid.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=25:duration=0.2",
+        "-c:v",
+        "libx264",
+        str(valid_mkv),
+    )
+
+    # Simulate ffprobe reporting missing/zero SAR so silent 1:1 assumption is prevented
+    missing_sar_container = {
+        "format": {"format_name": "matroska,webm", "start_time": "0.000000"},
+        "streams": [
+            {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 160,
+                "height": 120,
+                "pix_fmt": "yuv420p",
+                "sample_aspect_ratio": "0:1",
+                "r_frame_rate": "25/1",
+                "time_base": "1/1000",
+                "field_order": "progressive",
+                "disposition": {"attached_pic": 0},
+            }
+        ],
+        "chapters": [],
+    }
+    pix_fmt_table: dict[str, object] = {
+        "pixel_formats": [
+            {
+                "name": "yuv420p",
+                "log2_chroma_w": 1,
+                "log2_chroma_h": 1,
+                "flags": {},
+                "components": [{"bit_depth": 8}, {"bit_depth": 8}, {"bit_depth": 8}],
+            }
+        ]
+    }
+    frames_payload = {
+        "frames": [
+            {
+                "width": 160,
+                "height": 120,
+                "pix_fmt": "yuv420p",
+                "sample_aspect_ratio": "1:1",
+                "interlaced_frame": 0,
+                "repeat_pict": 0,
+                "pts_time": "0.000000",
+            }
+        ]
+    }
+
+    with patch(
+        "facescope.inspection._run_ffprobe",
+        side_effect=[missing_sar_container, pix_fmt_table],
+    ):
+        with pytest.raises(InspectionError, match="sample_aspect_ratio"):
+            inspect_mkv_source(valid_mkv)
+
+    # Simulate conflicting stream vs frame SAR
+    conflict_container = {
+        "format": {"format_name": "matroska,webm", "start_time": "0.000000"},
+        "streams": [
+            {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 160,
+                "height": 120,
+                "pix_fmt": "yuv420p",
+                "sample_aspect_ratio": "10:11",
+                "r_frame_rate": "25/1",
+                "time_base": "1/1000",
+                "field_order": "progressive",
+                "disposition": {"attached_pic": 0},
+            }
+        ],
+        "chapters": [],
+    }
+    with patch(
+        "facescope.inspection._run_ffprobe",
+        side_effect=[conflict_container, pix_fmt_table, frames_payload],
+    ):
+        with pytest.raises(InspectionError, match="conflicts with stream SAR"):
+            inspect_mkv_source(valid_mkv)

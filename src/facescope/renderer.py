@@ -1,0 +1,232 @@
+"""Single-pass replay renderer and atomic output publication."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from facescope.errors import RenderError, SourceMismatchError, VerificationError
+from facescope.inspection import InspectedSource, inspect_mkv_source
+from facescope.plan import CropPlan, GridSpec, validate_plan_for_source
+from facescope.verification import VerificationReport, verify_rendered_output
+
+
+@dataclass(frozen=True, slots=True)
+class EncodingConfig:
+    """Video encoder settings for single-pass square-pixel MKV replay."""
+
+    preset: str = "medium"
+    crf: int = 16
+    lossless: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayResult:
+    """Result of replaying a validated CropPlan onto a destination MKV."""
+
+    output_path: Path
+    plan: CropPlan
+    verification: VerificationReport | None
+    render_seconds: float
+
+
+def preflight_replay_capabilities() -> tuple[str, str]:
+    """Verify ffmpeg, ffprobe, libx264, and required filters are available."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffmpeg_bin is None or ffprobe_bin is None:
+        raise RenderError("Missing 'ffmpeg' or 'ffprobe' on PATH; install FFmpeg first.")
+
+    enc_proc = subprocess.run(
+        [ffmpeg_bin, "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if enc_proc.returncode != 0 or "libx264" not in enc_proc.stdout:
+        raise RenderError("FFmpeg lacks required 'libx264' encoder")
+
+    flt_proc = subprocess.run(
+        [ffmpeg_bin, "-hide_banner", "-filters"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if flt_proc.returncode != 0:
+        raise RenderError("Unable to query FFmpeg filters")
+    for required in ("sendcmd", "crop", "scale", "setsar", "settb"):
+        if required not in flt_proc.stdout:
+            raise RenderError(f"FFmpeg lacks required filter '{required}'")
+
+    return ffmpeg_bin, ffprobe_bin
+
+
+def _output_pixel_format(grid: GridSpec) -> str:
+    if grid == GridSpec(x_step=2, y_step=2):
+        return "yuv420p"
+    if grid == GridSpec(x_step=2, y_step=1):
+        return "yuv422p"
+    if grid == GridSpec(x_step=1, y_step=1):
+        return "yuv444p"
+    raise RenderError(f"Unsupported output raster chroma grid {grid}")
+
+
+def _sendcmd_script(plan: CropPlan, inspected: InspectedSource) -> str:
+    lines: list[str] = []
+    pts_times = inspected.frame_pts_times
+    for shot in plan.shots[1:]:
+        t_prev = pts_times[shot.start_frame - 1]
+        t_curr = pts_times[shot.start_frame]
+        t_mid = (t_prev + t_curr) / 2
+        lines.append(f"{float(t_mid):.6f} crop y {int(shot.crop.top)};\n")
+    return "".join(lines)
+
+
+def replay_crop_plan(
+    plan: CropPlan,
+    source_path: str | os.PathLike[str],
+    destination_path: str | os.PathLike[str],
+    *,
+    encoding: EncodingConfig | None = None,
+    verify: bool = True,
+    luma_tolerance: float = 4.0,
+) -> ReplayResult:
+    """Revalidate a saved plan against source bytes/stream, render once, verify, and publish."""
+    ffmpeg_bin, _ = preflight_replay_capabilities()
+    src_path = Path(source_path)
+    dest_path = Path(destination_path)
+
+    if src_path.resolve() == dest_path.resolve():
+        raise RenderError("Destination path must differ from source path")
+
+    validate_plan_for_source(plan, src_path)
+    inspected = inspect_mkv_source(src_path)
+    if inspected.stream_identity != plan.stream:
+        raise SourceMismatchError(
+            f"Stream mismatch: plan binds {plan.stream}, source has {inspected.stream_identity}"
+        )
+    if inspected.source_geometry != plan.source_geometry:
+        raise SourceMismatchError(
+            f"Source geometry mismatch: plan has {plan.source_geometry}, "
+            f"source has {inspected.source_geometry}"
+        )
+
+    out_pix_fmt = _output_pixel_format(plan.target.grid)
+    cfg = EncodingConfig() if encoding is None else encoding
+    if cfg.crf < 0 or cfg.crf > 51:
+        raise RenderError(f"CRF must be in [0, 51], got {cfg.crf}")
+
+    dest_resolved = dest_path.resolve()
+    dest_resolved.parent.mkdir(parents=True, exist_ok=True)
+    src_resolved = src_path.resolve()
+
+    fd, raw_candidate = tempfile.mkstemp(
+        prefix=f".{dest_resolved.name}.",
+        suffix=".tmp.mkv",
+        dir=str(dest_resolved.parent),
+    )
+    os.close(fd)
+    candidate_path = Path(raw_candidate)
+
+    try:
+        started = time.perf_counter()
+        with tempfile.TemporaryDirectory() as cmd_dir:
+            commands = _sendcmd_script(plan, inspected)
+            if commands:
+                (Path(cmd_dir) / "commands.txt").write_text(commands, encoding="utf-8")
+
+            tb = inspected.time_base
+            vf_parts = [f"settb={tb.numerator}/{tb.denominator}"]
+            if commands:
+                vf_parts.append("sendcmd=f=commands.txt")
+            y0 = int(plan.shots[0].crop.top)
+            crop_h = int(plan.shots[0].crop.height)
+            vf_parts.append(f"crop={plan.source_geometry.stored_width}:{crop_h}:0:{y0}:exact=1")
+            vf_parts.append(
+                f"scale={plan.target.output_width}:{plan.target.output_height}:flags=spline"
+            )
+            vf_parts.append("setsar=1/1")
+
+            cmd: list[str] = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-copyts",
+                "-i",
+                str(src_resolved),
+                "-map",
+                "0",
+                "-c",
+                "copy",
+                "-filter:v:0",
+                ",".join(vf_parts),
+                "-c:v:0",
+                "libx264",
+                "-preset",
+                cfg.preset,
+            ]
+            if cfg.lossless:
+                cmd.extend(["-qp", "0"])
+            else:
+                cmd.extend(["-crf", str(cfg.crf)])
+            cmd.extend(
+                [
+                    "-pix_fmt",
+                    out_pix_fmt,
+                    "-enc_time_base",
+                    "-1",
+                    "-fps_mode",
+                    "passthrough",
+                ]
+            )
+            if inspected.color.color_range is not None:
+                cmd.extend(["-color_range", inspected.color.color_range])
+            if inspected.color.color_primaries is not None:
+                cmd.extend(["-color_primaries", inspected.color.color_primaries])
+            if inspected.color.color_transfer is not None:
+                cmd.extend(["-color_trc", inspected.color.color_transfer])
+            if inspected.color.color_space is not None:
+                cmd.extend(["-colorspace", inspected.color.color_space])
+            if inspected.color.chroma_location is not None:
+                cmd.extend(["-chroma_sample_location", inspected.color.chroma_location])
+            cmd.extend(["-map_chapters", "0", "-map_metadata", "0", str(candidate_path)])
+
+            proc = subprocess.run(cmd, cwd=cmd_dir, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+                raise RenderError(f"FFmpeg single-pass render failed: {detail}")
+
+        render_seconds = time.perf_counter() - started
+
+        report: VerificationReport | None = None
+        if verify:
+            report = verify_rendered_output(
+                inspected,
+                plan,
+                candidate_path,
+                luma_tolerance=luma_tolerance,
+            )
+            if not report.passed:
+                failures = [f"{c.name}: {c.detail}" for c in report.checks if not c.passed]
+                raise VerificationError(
+                    "Rendered output failed independent verification: " + "; ".join(failures)
+                )
+
+        os.replace(candidate_path, dest_resolved)
+        return ReplayResult(
+            output_path=dest_path,
+            plan=plan,
+            verification=report,
+            render_seconds=render_seconds,
+        )
+    finally:
+        if candidate_path.exists():
+            candidate_path.unlink(missing_ok=True)

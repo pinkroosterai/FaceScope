@@ -1,0 +1,443 @@
+"""Unit tests for the Phase 1 crop plan contract, serialization, and validation."""
+
+from __future__ import annotations
+
+import json
+from fractions import Fraction
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from facescope import (
+    PLAN_SCHEMA_VERSION,
+    AppliedRect,
+    ClippedObservation,
+    CropPlan,
+    CropReason,
+    FaceScopeError,
+    GridSpec,
+    PlanValidationError,
+    PlanVersionError,
+    ProtectedRegionEvidence,
+    ShotPlan,
+    ShotStrategy,
+    SourceGeometry,
+    SourceIdentity,
+    SourceMismatchError,
+    StreamIdentity,
+    TargetSpec,
+    compute_source_identity,
+    dump_plan_json,
+    load_plan_json,
+    plan_from_dict,
+    plan_to_dict,
+    validate_crop_plan,
+    validate_plan_for_source,
+)
+
+
+def _sample_source_identity() -> SourceIdentity:
+    return SourceIdentity(content_sha256="sha256:" + ("a" * 64), byte_size=4096)
+
+
+def _sample_stream_identity() -> StreamIdentity:
+    return StreamIdentity(stream_index=0, codec_name="h264", track_uid="1001")
+
+
+def _sample_anamorphic_plan() -> CropPlan:
+    # 720x480 with SAR 10/11 => display width 7200/11 (~654.545), 16:9 ideal height 4050/11
+    # Nearest legal even height for y_step=2 is 368.
+    source_geom = SourceGeometry(
+        stored_width=720,
+        stored_height=480,
+        sar=Fraction(10, 11),
+        frame_count=20,
+        grid=GridSpec(x_step=2, y_step=2),
+    )
+    target = TargetSpec(
+        dar=Fraction(16, 9),
+        output_width=640,
+        output_height=360,
+        grid=GridSpec(x_step=2, y_step=2),
+    )
+    display_w = source_geom.display_width
+    shot0 = ShotPlan(
+        start_frame=0,
+        end_frame_exclusive=8,
+        strategy=ShotStrategy.STATIC,
+        crop=AppliedRect(
+            left=Fraction(0, 1),
+            top=Fraction(56, 1),
+            right=display_w,
+            bottom=Fraction(424, 1),
+        ),
+        reason=CropReason.CENTERED_NO_FACES,
+    )
+    shot1 = ShotPlan(
+        start_frame=8,
+        end_frame_exclusive=14,
+        strategy=ShotStrategy.STATIC,
+        crop=AppliedRect(
+            left=Fraction(0, 1),
+            top=Fraction(10, 1),
+            right=display_w,
+            bottom=Fraction(378, 1),
+        ),
+        reason=CropReason.ALL_FACES_RETAINED,
+        protected_regions=(
+            ProtectedRegionEvidence(
+                frame_index=9,
+                track_id=1,
+                left=Fraction(200, 1),
+                top=Fraction(20, 1),
+                right=Fraction(320, 1),
+                bottom=Fraction(140, 1),
+                weight=Fraction(3, 4),
+                confidence=Fraction(9, 10),
+            ),
+        ),
+    )
+    shot2 = ShotPlan(
+        start_frame=14,
+        end_frame_exclusive=20,
+        strategy=ShotStrategy.STATIC,
+        crop=AppliedRect(
+            left=Fraction(0, 1),
+            top=Fraction(0, 1),
+            right=display_w,
+            bottom=Fraction(368, 1),
+        ),
+        reason=CropReason.INFEASIBLE_BEST_RETENTION,
+        protected_regions=(
+            ProtectedRegionEvidence(
+                frame_index=15,
+                track_id=2,
+                left=Fraction(100, 1),
+                top=Fraction(10, 1),
+                right=Fraction(220, 1),
+                bottom=Fraction(130, 1),
+                weight=Fraction(4, 5),
+                confidence=Fraction(19, 20),
+            ),
+            ProtectedRegionEvidence(
+                frame_index=15,
+                track_id=3,
+                left=Fraction(350, 1),
+                top=Fraction(350, 1),
+                right=Fraction(470, 1),
+                bottom=Fraction(470, 1),
+                weight=Fraction(1, 5),
+                confidence=Fraction(4, 5),
+            ),
+        ),
+        clipped_observations=(
+            ClippedObservation(
+                frame_index=15,
+                track_id=3,
+                retained_fraction=Fraction(3, 20),
+                weight=Fraction(1, 5),
+            ),
+        ),
+    )
+    return CropPlan(
+        schema_version=PLAN_SCHEMA_VERSION,
+        source=_sample_source_identity(),
+        stream=_sample_stream_identity(),
+        source_geometry=source_geom,
+        target=target,
+        shots=(shot0, shot1, shot2),
+    )
+
+
+def test_import_and_roundtrip_without_console_output(capsys: pytest.CaptureFixture[str]) -> None:
+    plan = _sample_anamorphic_plan()
+    assert plan.source_geometry.display_width == Fraction(7200, 11)
+    assert plan.source_geometry.dar == Fraction(15, 11)
+
+    encoded = dump_plan_json(plan)
+    decoded = load_plan_json(encoded)
+    assert decoded == plan
+    assert decoded.shots[0].crop.right == Fraction(7200, 11)
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_canonical_rational_encoding_in_json() -> None:
+    payload = plan_to_dict(_sample_anamorphic_plan())
+    geom = payload["source_geometry"]
+    assert isinstance(geom, dict)
+    assert geom["sar"] == "10/11"
+    shots = payload["shots"]
+    assert isinstance(shots, list)
+    shot0 = cast(dict[str, object], shots[0])
+    first_crop = shot0["crop"]
+    assert first_crop == {
+        "left": "0/1",
+        "top": "56/1",
+        "right": "7200/11",
+        "bottom": "424/1",
+    }
+
+
+def test_content_identity_distinguishes_bytes_from_filename(tmp_path: Path) -> None:
+    original = tmp_path / "episode_01.mkv"
+    renamed = tmp_path / "completely_different_name.mkv"
+    modified = tmp_path / "episode_01_edited.mkv"
+
+    raw_bytes = b"matroska-test-payload-0123456789"
+    original.write_bytes(raw_bytes)
+    renamed.write_bytes(raw_bytes)
+    modified.write_bytes(raw_bytes[:-1] + b"X")
+
+    id_orig = compute_source_identity(original)
+    id_renamed = compute_source_identity(renamed)
+    id_modified = compute_source_identity(modified)
+
+    assert id_orig == id_renamed
+    assert id_orig != id_modified
+
+    base_plan = _sample_anamorphic_plan()
+    bound_plan = CropPlan(
+        schema_version=base_plan.schema_version,
+        source=id_orig,
+        stream=base_plan.stream,
+        source_geometry=base_plan.source_geometry,
+        target=base_plan.target,
+        shots=base_plan.shots,
+    )
+
+    validate_plan_for_source(bound_plan, original, stream=base_plan.stream)
+    validate_plan_for_source(bound_plan, renamed, stream=base_plan.stream)
+
+    with pytest.raises(SourceMismatchError):
+        validate_plan_for_source(bound_plan, modified)
+
+    wrong_stream = StreamIdentity(stream_index=1, codec_name="h264", track_uid="1001")
+    with pytest.raises(SourceMismatchError):
+        validate_plan_for_source(bound_plan, original, stream=wrong_stream)
+
+
+def test_empty_source_rejected(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.mkv"
+    empty.write_bytes(b"")
+    with pytest.raises(PlanValidationError):
+        compute_source_identity(empty)
+
+
+def test_equal_dar_requires_no_vertical_crop() -> None:
+    geom = SourceGeometry(
+        stored_width=1280,
+        stored_height=720,
+        sar=Fraction(1, 1),
+        frame_count=10,
+        grid=GridSpec(x_step=2, y_step=2),
+    )
+    target = TargetSpec(
+        dar=Fraction(16, 9),
+        output_width=1280,
+        output_height=720,
+        grid=GridSpec(x_step=2, y_step=2),
+    )
+    valid = CropPlan(
+        schema_version=1,
+        source=_sample_source_identity(),
+        stream=_sample_stream_identity(),
+        source_geometry=geom,
+        target=target,
+        shots=(
+            ShotPlan(
+                start_frame=0,
+                end_frame_exclusive=10,
+                strategy=ShotStrategy.STATIC,
+                crop=AppliedRect(Fraction(0), Fraction(0), Fraction(1280), Fraction(720)),
+                reason=CropReason.CENTERED_NO_FACES,
+            ),
+        ),
+    )
+    validate_crop_plan(valid)
+
+    cropped = CropPlan(
+        schema_version=1,
+        source=_sample_source_identity(),
+        stream=_sample_stream_identity(),
+        source_geometry=geom,
+        target=target,
+        shots=(
+            ShotPlan(
+                start_frame=0,
+                end_frame_exclusive=10,
+                strategy=ShotStrategy.STATIC,
+                crop=AppliedRect(Fraction(0), Fraction(2), Fraction(1280), Fraction(720)),
+                reason=CropReason.CENTERED_NO_FACES,
+            ),
+        ),
+    )
+    with pytest.raises(PlanValidationError):
+        validate_crop_plan(cropped)
+
+
+@pytest.mark.parametrize("bad_version", [0, 2, -1, "1", True, 1.0, None])
+def test_unknown_or_malformed_version_rejected(bad_version: object) -> None:
+    payload = plan_to_dict(_sample_anamorphic_plan())
+    payload["schema_version"] = bad_version
+    with pytest.raises(PlanVersionError):
+        plan_from_dict(payload)
+
+
+def test_missing_version_rejected() -> None:
+    payload = plan_to_dict(_sample_anamorphic_plan())
+    del payload["schema_version"]
+    with pytest.raises(PlanVersionError):
+        plan_from_dict(payload)
+
+
+@pytest.mark.parametrize(
+    "bad_sar",
+    ["0/1", "-1/2", "1.5", 1.5, "16:9", "1/0", "1/-2", " 1/1", "+1/1", "01/1", True, None],
+)
+def test_invalid_ratios_rejected(bad_sar: object) -> None:
+    payload = plan_to_dict(_sample_anamorphic_plan())
+    geom = payload["source_geometry"]
+    assert isinstance(geom, dict)
+    geom["sar"] = bad_sar
+    with pytest.raises(PlanValidationError):
+        plan_from_dict(payload)
+
+
+def test_target_narrower_than_source_or_raster_mismatch_rejected() -> None:
+    payload = plan_to_dict(_sample_anamorphic_plan())
+    target = payload["target"]
+    assert isinstance(target, dict)
+    # Narrower than 15/11 source DAR: 4/3 < 15/11
+    target["dar"] = "4/3"
+    target["output_width"] = 640
+    target["output_height"] = 480
+    with pytest.raises(PlanValidationError):
+        plan_from_dict(payload)
+
+    # Non-16:9 output raster when target.dar is 16:9
+    payload2 = plan_to_dict(_sample_anamorphic_plan())
+    target2 = payload2["target"]
+    assert isinstance(target2, dict)
+    target2["output_width"] = 642
+    target2["output_height"] = 360
+    with pytest.raises(PlanValidationError):
+        plan_from_dict(payload2)
+
+
+def test_gaps_overlaps_and_incomplete_coverage_rejected() -> None:
+    base = _sample_anamorphic_plan()
+
+    # Gap between shot 0 [0, 8) and shot 1 [9, 14)
+    gap_payload = plan_to_dict(base)
+    shots = gap_payload["shots"]
+    assert isinstance(shots, list)
+    shots[1]["start_frame"] = 9
+    with pytest.raises(PlanValidationError, match="gap or overlap"):
+        plan_from_dict(gap_payload)
+
+    # Overlap between shot 0 [0, 8) and shot 1 [7, 14)
+    overlap_payload = plan_to_dict(base)
+    overlap_shots = overlap_payload["shots"]
+    assert isinstance(overlap_shots, list)
+    overlap_shots[1]["start_frame"] = 7
+    with pytest.raises(PlanValidationError, match="gap or overlap"):
+        plan_from_dict(overlap_payload)
+
+    # Incomplete coverage at end
+    incomplete_payload = plan_to_dict(base)
+    incomplete_shots = incomplete_payload["shots"]
+    assert isinstance(incomplete_shots, list)
+    incomplete_shots[-1]["end_frame_exclusive"] = 19
+    with pytest.raises(PlanValidationError, match="incomplete"):
+        plan_from_dict(incomplete_payload)
+
+    # Empty shots list
+    empty_shots_payload = plan_to_dict(base)
+    empty_shots_payload["shots"] = []
+    with pytest.raises(PlanValidationError):
+        plan_from_dict(empty_shots_payload)
+
+    # Does not start at frame 0
+    nonzero_start = plan_to_dict(base)
+    nz_shots = nonzero_start["shots"]
+    assert isinstance(nz_shots, list)
+    nz_shots[0]["start_frame"] = 1
+    with pytest.raises(PlanValidationError):
+        plan_from_dict(nonzero_start)
+
+
+def test_illegal_rectangles_rejected() -> None:
+    base = _sample_anamorphic_plan()
+
+    # Unaligned y (odd row under y_step=2)
+    unaligned = plan_to_dict(base)
+    shots = unaligned["shots"]
+    assert isinstance(shots, list)
+    shots[0]["crop"]["top"] = "55/1"
+    shots[0]["crop"]["bottom"] = "423/1"
+    with pytest.raises(PlanValidationError, match="y_step"):
+        plan_from_dict(unaligned)
+
+    # Non-integer y
+    non_int_y = plan_to_dict(base)
+    shots = non_int_y["shots"]
+    assert isinstance(shots, list)
+    shots[0]["crop"]["top"] = "111/2"
+    shots[0]["crop"]["bottom"] = "847/2"
+    with pytest.raises(PlanValidationError, match="integer stored rows"):
+        plan_from_dict(non_int_y)
+
+    # Out of vertical bounds
+    oob = plan_to_dict(base)
+    shots = oob["shots"]
+    assert isinstance(shots, list)
+    shots[0]["crop"]["top"] = "200/1"
+    shots[0]["crop"]["bottom"] = "568/1"
+    with pytest.raises(PlanValidationError, match="out of bounds"):
+        plan_from_dict(oob)
+
+    # Not full display width
+    narrow_x = plan_to_dict(base)
+    shots = narrow_x["shots"]
+    assert isinstance(shots, list)
+    shots[0]["crop"]["left"] = "2/1"
+    with pytest.raises(PlanValidationError, match="full display width"):
+        plan_from_dict(narrow_x)
+
+    # Wrong height relative to target DAR
+    wrong_h = plan_to_dict(base)
+    shots = wrong_h["shots"]
+    assert isinstance(shots, list)
+    shots[0]["crop"]["top"] = "100/1"
+    shots[0]["crop"]["bottom"] = "200/1"
+    with pytest.raises(PlanValidationError, match="ideal height"):
+        plan_from_dict(wrong_h)
+
+
+def test_contradictory_evidence_and_malformed_json_rejected() -> None:
+    base = _sample_anamorphic_plan()
+
+    # CENTERED_NO_FACES cannot carry protected_regions
+    contradictory = plan_to_dict(base)
+    shots = contradictory["shots"]
+    assert isinstance(shots, list)
+    shots[0]["protected_regions"] = shots[1]["protected_regions"]
+    shots[0]["protected_regions"][0]["frame_index"] = 1
+    with pytest.raises(PlanValidationError):
+        plan_from_dict(contradictory)
+
+    # Extra key rejected
+    extra_key = plan_to_dict(base)
+    extra_key["unexpected"] = 123
+    with pytest.raises(PlanValidationError, match="unexpected keys"):
+        plan_from_dict(extra_key)
+
+    # Non-standard JSON NaN rejected
+    bad_json = json.dumps(plan_to_dict(base)).replace("4096", "NaN")
+    assert "NaN" in bad_json
+    with pytest.raises(FaceScopeError):
+        load_plan_json(bad_json)

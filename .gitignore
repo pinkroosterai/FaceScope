@@ -1,0 +1,33 @@
+# Local planning, research, and agent instructions
+/docs/
+AGENTS.md
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+.agents/
+.pi/
+
+# Local secrets
+.env
+.env.*
+
+# Local media, intermediates, and downloaded model weights
+/clips/
+/samples/
+*.mkv
+*.mp4
+*.onnx
+/input/
+/output/
+/work/
+/models/
+
+# Python / uv / tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/

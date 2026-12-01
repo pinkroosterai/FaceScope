@@ -1,0 +1,33 @@
+"""Caller-visible error hierarchy for FaceScope."""
+
+
+class FaceScopeError(Exception):
+    """Base error raised for all FaceScope library failures."""
+
+
+class PlanValidationError(FaceScopeError):
+    """Raised when a crop plan fails structural, rational, or geometric validation."""
+
+
+class PlanVersionError(PlanValidationError):
+    """Raised when a crop plan carries a missing, malformed, or unsupported schema version."""
+
+
+class SourceMismatchError(PlanValidationError):
+    """Raised when a crop plan does not match the target source bytes or video stream."""
+
+
+class InspectionError(FaceScopeError):
+    """Raised when source media inspection fails or violates the accepted profile."""
+
+
+class AnalysisError(FaceScopeError):
+    """Raised when shot cut detection, model loading, or face detection fails."""
+
+
+class RenderError(FaceScopeError):
+    """Raised when replay preflight, plan binding, or single-pass encoding fails."""
+
+
+class VerificationError(FaceScopeError):
+    """Raised when independent verification of a rendered candidate fails."""

@@ -1,0 +1,592 @@
+"""Trustworthy source inspection and D9 profile preflight for MKV media."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from collections.abc import Mapping
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+from typing import cast
+
+from facescope.errors import InspectionError, PlanValidationError
+from facescope.plan import (
+    GridSpec,
+    SourceGeometry,
+    SourceIdentity,
+    StreamIdentity,
+    compute_source_identity,
+)
+
+_HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67", "smpte428"})
+_HDR_PRIMARIES = frozenset({"bt2020"})
+_HDR_SPACES = frozenset({"bt2020nc", "bt2020c"})
+_HDR_SIDE_DATA = frozenset(
+    {
+        "Mastering display metadata",
+        "Content light level metadata",
+        "DOVI configuration record",
+        "HDR10+ Dynamic Metadata",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ColorInterpretation:
+    """Validated SDR color interpretation tags carried by the video stream."""
+
+    color_range: str | None
+    color_primaries: str | None
+    color_transfer: str | None
+    color_space: str | None
+    chroma_location: str | None
+    bits_per_raw_sample: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerStreamInfo:
+    """Metadata inventory entry for any stream in the container."""
+
+    stream_index: int
+    codec_type: str
+    codec_name: str
+    language: str | None
+    title: str | None
+    start_time: Fraction | None
+    dispositions: tuple[str, ...]
+    filename: str | None
+    mimetype: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ChapterInfo:
+    """Container chapter entry."""
+
+    chapter_id: int
+    start_time: Fraction
+    end_time: Fraction
+    title: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class InspectedSource:
+    """Verified D9-compliant MKV source facts for planning and replay."""
+
+    path: Path
+    source_identity: SourceIdentity
+    stream_identity: StreamIdentity
+    source_geometry: SourceGeometry
+    pix_fmt: str
+    frame_rate: Fraction
+    time_base: Fraction
+    video_start_time: Fraction
+    format_start_time: Fraction
+    frame_pts_times: tuple[Fraction, ...]
+    color: ColorInterpretation
+    streams: tuple[ContainerStreamInfo, ...]
+    chapters: tuple[ChapterInfo, ...]
+
+
+def preflight_inspection_capabilities() -> str:
+    """Verify that ffprobe is installed and executable; return its path."""
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin is None:
+        raise InspectionError("Missing required tool 'ffprobe' on PATH; install FFmpeg first.")
+    return ffprobe_bin
+
+
+def _run_ffprobe(ffprobe_bin: str, args: list[str]) -> dict[str, object]:
+    proc = subprocess.run(
+        [ffprobe_bin, "-v", "error", *args, "-of", "json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip().splitlines()
+        msg = detail[-1] if detail else f"exit code {proc.returncode}"
+        raise InspectionError(f"ffprobe failed: {msg}")
+    try:
+        parsed: object = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise InspectionError(f"ffprobe returned invalid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise InspectionError("ffprobe output root is not a JSON object")
+    return cast(dict[str, object], parsed)
+
+
+def _parse_ratio(raw: object, *, separator: str = "/") -> Fraction | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text in {"N/A", "unknown", "0/0", "0:0"}:
+        return None
+    normalized = text.replace(separator, "/")
+    try:
+        val = Fraction(normalized)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return val if val > 0 else None
+
+
+def _parse_optional_time(raw: object) -> Fraction | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text == "N/A":
+        return None
+    try:
+        return Fraction(text)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise InspectionError(f"Invalid timestamp value {raw!r}") from exc
+
+
+def _normalize_tag(raw: object) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.lower() in {"unknown", "unspecified", "reserved"}:
+        return None
+    return text
+
+
+def _is_picture_stream(stream: Mapping[str, object]) -> bool:
+    if stream.get("codec_type") != "video":
+        return False
+    disp = stream.get("disposition")
+    if isinstance(disp, Mapping):
+        attached = cast(Mapping[object, object], disp).get("attached_pic", 0)
+        if attached:
+            return False
+    return True
+
+
+def _check_no_rotation(obj: Mapping[str, object], *, context: str) -> None:
+    side_data = obj.get("side_data_list")
+    if isinstance(side_data, list):
+        for entry in cast(list[object], side_data):
+            if not isinstance(entry, Mapping):
+                continue
+            item = cast(Mapping[str, object], entry)
+            if "rotation" in item and item["rotation"] is not None:
+                try:
+                    rot = float(str(item["rotation"]))
+                except ValueError as exc:
+                    raise InspectionError(
+                        f"Malformed rotation metadata in {context}: {item['rotation']!r}"
+                    ) from exc
+                if round(rot) % 360 != 0 or abs(rot - round(rot)) > 1e-6:
+                    raise InspectionError(
+                        f"Rotated video ({rot} deg in {context}) is outside upright D9 envelope"
+                    )
+    tags = obj.get("tags")
+    if isinstance(tags, Mapping):
+        raw_rot = cast(Mapping[object, object], tags).get("rotate")
+        if raw_rot is not None:
+            try:
+                rot_tag = float(str(raw_rot))
+            except ValueError as exc:
+                raise InspectionError(f"Malformed rotate tag in {context}: {raw_rot!r}") from exc
+            if round(rot_tag) % 360 != 0 or abs(rot_tag - round(rot_tag)) > 1e-6:
+                raise InspectionError(
+                    f"Rotated video tag ({rot_tag} deg in {context}) is unsupported"
+                )
+
+
+def _check_sdr(obj: Mapping[str, object], *, context: str) -> None:
+    transfer = _normalize_tag(obj.get("color_transfer"))
+    if transfer is not None and transfer in _HDR_TRANSFERS:
+        raise InspectionError(f"HDR transfer '{transfer}' in {context} is outside SDR envelope")
+    primaries = _normalize_tag(obj.get("color_primaries"))
+    if primaries is not None and primaries in _HDR_PRIMARIES:
+        raise InspectionError(f"HDR primaries '{primaries}' in {context} is outside SDR envelope")
+    space = _normalize_tag(obj.get("color_space") or obj.get("colorspace"))
+    if space is not None and space in _HDR_SPACES:
+        raise InspectionError(f"HDR color space '{space}' in {context} is outside SDR envelope")
+
+    side_data = obj.get("side_data_list")
+    if isinstance(side_data, list):
+        for entry in cast(list[object], side_data):
+            if not isinstance(entry, Mapping):
+                continue
+            sd_type = str(cast(Mapping[str, object], entry).get("side_data_type", ""))
+            if sd_type in _HDR_SIDE_DATA or "HDR" in sd_type or "DOVI" in sd_type:
+                raise InspectionError(f"HDR side data '{sd_type}' in {context} is unsupported")
+
+
+def _lookup_pixel_format_grid(ffprobe_bin: str, pix_fmt: str) -> tuple[GridSpec, int]:
+    info = _run_ffprobe(ffprobe_bin, ["-show_pixel_formats"])
+    formats = info.get("pixel_formats")
+    if not isinstance(formats, list):
+        raise InspectionError("ffprobe did not return pixel_formats table")
+    for raw_fmt in cast(list[object], formats):
+        if not isinstance(raw_fmt, Mapping):
+            continue
+        fmt = cast(Mapping[str, object], raw_fmt)
+        if fmt.get("name") != pix_fmt:
+            continue
+        flags = fmt.get("flags")
+        if isinstance(flags, Mapping):
+            flag_map = cast(Mapping[str, object], flags)
+            if flag_map.get("hwaccel") or flag_map.get("palette") or flag_map.get("bitstream"):
+                raise InspectionError(f"Unsupported pixel format flags for {pix_fmt!r}")
+        log2_w = fmt.get("log2_chroma_w")
+        log2_h = fmt.get("log2_chroma_h")
+        if not isinstance(log2_w, int) or not isinstance(log2_h, int):
+            raise InspectionError(
+                f"Missing chroma subsampling metadata for pixel format {pix_fmt!r}"
+            )
+        components = fmt.get("components")
+        max_depth = 8
+        if isinstance(components, list):
+            depths: list[int] = []
+            for comp in cast(list[object], components):
+                if isinstance(comp, Mapping):
+                    depth = cast(Mapping[str, object], comp).get("bit_depth")
+                    if isinstance(depth, int) and not isinstance(depth, bool):
+                        depths.append(depth)
+            if depths:
+                max_depth = max(depths)
+        return GridSpec(x_step=1 << log2_w, y_step=1 << log2_h), max_depth
+    raise InspectionError(f"Unknown or unsupported pixel format {pix_fmt!r}")
+
+
+def _extract_color(obj: Mapping[str, object], *, bits_raw: int | None) -> ColorInterpretation:
+    return ColorInterpretation(
+        color_range=_normalize_tag(obj.get("color_range")),
+        color_primaries=_normalize_tag(obj.get("color_primaries")),
+        color_transfer=_normalize_tag(obj.get("color_transfer")),
+        color_space=_normalize_tag(obj.get("color_space") or obj.get("colorspace")),
+        chroma_location=_normalize_tag(obj.get("chroma_location")),
+        bits_per_raw_sample=bits_raw,
+    )
+
+
+def _merge_strict_tag(stream_val: str | None, frame_val: str | None, *, name: str) -> str | None:
+    if stream_val is not None and frame_val is not None and stream_val != frame_val:
+        raise InspectionError(
+            f"Conflicting {name} metadata: stream reports {stream_val!r}, "
+            f"decoded frame reports {frame_val!r}"
+        )
+    return stream_val if stream_val is not None else frame_val
+
+
+def _parse_stream_inventory(raw_stream: Mapping[str, object]) -> ContainerStreamInfo:
+    raw_tags = raw_stream.get("tags")
+    tags: Mapping[str, object] = (
+        cast(Mapping[str, object], raw_tags) if isinstance(raw_tags, Mapping) else {}
+    )
+    raw_disp = raw_stream.get("disposition")
+    disp: Mapping[str, object] = (
+        cast(Mapping[str, object], raw_disp) if isinstance(raw_disp, Mapping) else {}
+    )
+
+    lang_obj = tags.get("language") or tags.get("LANGUAGE")
+    lang_str = str(lang_obj) if lang_obj is not None else None
+    if lang_str == "und":
+        lang_str = None
+    title_obj = tags.get("title") or tags.get("TITLE")
+    filename_obj = tags.get("filename") or tags.get("FILENAME")
+    mimetype_obj = tags.get("mimetype") or tags.get("MIMETYPE")
+
+    idx_obj = raw_stream.get("index")
+    if isinstance(idx_obj, bool) or not isinstance(idx_obj, int):
+        raise InspectionError(f"Container stream missing integer index: {idx_obj!r}")
+
+    return ContainerStreamInfo(
+        stream_index=idx_obj,
+        codec_type=str(raw_stream.get("codec_type", "unknown")),
+        codec_name=str(raw_stream.get("codec_name", "unknown")),
+        language=lang_str,
+        title=str(title_obj) if title_obj is not None else None,
+        start_time=_parse_optional_time(raw_stream.get("start_time")),
+        dispositions=tuple(str(k) for k, v in disp.items() if v),
+        filename=str(filename_obj) if filename_obj is not None else None,
+        mimetype=str(mimetype_obj) if mimetype_obj is not None else None,
+    )
+
+
+def _parse_chapters(raw_chapters: object) -> tuple[ChapterInfo, ...]:
+    if not isinstance(raw_chapters, list):
+        return ()
+    chapters: list[ChapterInfo] = []
+    for raw_ch in cast(list[object], raw_chapters):
+        if not isinstance(raw_ch, Mapping):
+            continue
+        ch = cast(Mapping[str, object], raw_ch)
+        ch_id = ch.get("id")
+        if isinstance(ch_id, bool) or not isinstance(ch_id, int):
+            raise InspectionError(f"Chapter missing integer id: {ch_id!r}")
+        start = _parse_optional_time(ch.get("start_time"))
+        end = _parse_optional_time(ch.get("end_time"))
+        if start is None or end is None or end < start:
+            raise InspectionError(f"Chapter {ch_id} has invalid time range [{start}, {end}]")
+        tags = ch.get("tags")
+        title: str | None = None
+        if isinstance(tags, Mapping):
+            raw_title = cast(Mapping[object, object], tags).get("title")
+            if raw_title is not None:
+                title = str(raw_title)
+        chapters.append(ChapterInfo(chapter_id=ch_id, start_time=start, end_time=end, title=title))
+    return tuple(chapters)
+
+
+def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
+    """Inspect and validate a progressive CFR SDR MKV file against the D9 profile."""
+    ffprobe_bin = preflight_inspection_capabilities()
+    path = Path(source_path)
+    if not path.is_file():
+        raise InspectionError(f"Source path is not a readable file: {path}")
+
+    try:
+        source_id = compute_source_identity(path)
+    except PlanValidationError as exc:
+        raise InspectionError(str(exc)) from exc
+
+    container_info = _run_ffprobe(
+        ffprobe_bin,
+        ["-show_format", "-show_streams", "-show_chapters", str(path)],
+    )
+    fmt_obj = container_info.get("format")
+    if not isinstance(fmt_obj, Mapping):
+        raise InspectionError("Missing format metadata in ffprobe output")
+    fmt = cast(Mapping[str, object], fmt_obj)
+    format_names = {part.strip() for part in str(fmt.get("format_name", "")).split(",")}
+    if "matroska" not in format_names:
+        raise InspectionError(
+            f"Unsupported container format {fmt.get('format_name')!r}; expected Matroska (MKV)"
+        )
+    format_start = _parse_optional_time(fmt.get("start_time"))
+    if format_start is None:
+        format_start = Fraction(0, 1)
+
+    raw_streams = container_info.get("streams")
+    if not isinstance(raw_streams, list):
+        raise InspectionError("Missing streams metadata in ffprobe output")
+    stream_dicts = [
+        cast(Mapping[str, object], s)
+        for s in cast(list[object], raw_streams)
+        if isinstance(s, Mapping)
+    ]
+    inventory = tuple(_parse_stream_inventory(s) for s in stream_dicts)
+    picture_streams = [s for s in stream_dicts if _is_picture_stream(s)]
+    if len(picture_streams) == 0:
+        raise InspectionError(f"Source has no moving-picture video stream: {path}")
+    if len(picture_streams) > 1:
+        raise InspectionError(
+            f"Source has {len(picture_streams)} moving-picture video streams; D9 requires exactly 1"
+        )
+    video = picture_streams[0]
+    stream_index = int(cast(int, video["index"]))
+    codec_name = str(video.get("codec_name", "")).strip()
+    if not codec_name:
+        raise InspectionError("Selected video stream has missing codec_name")
+
+    raw_tags = video.get("tags")
+    track_uid: str | None = None
+    if isinstance(raw_tags, Mapping):
+        uid_val = cast(Mapping[object, object], raw_tags).get("UID")
+        if uid_val is not None and str(uid_val).strip():
+            track_uid = str(uid_val).strip()
+    stream_id = StreamIdentity(
+        stream_index=stream_index, codec_name=codec_name, track_uid=track_uid
+    )
+
+    _check_no_rotation(video, context="video stream")
+    _check_sdr(video, context="video stream")
+
+    field_order = _normalize_tag(video.get("field_order"))
+    if field_order is not None and field_order != "progressive":
+        raise InspectionError(f"Interlaced field_order {field_order!r} is outside D9 envelope")
+
+    width = video.get("width")
+    height = video.get("height")
+    if (
+        isinstance(width, bool)
+        or isinstance(height, bool)
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+        or width <= 0
+        or height <= 0
+    ):
+        raise InspectionError(f"Invalid video stream dimensions: {width!r}x{height!r}")
+
+    pix_fmt_obj = video.get("pix_fmt")
+    if not isinstance(pix_fmt_obj, str) or not pix_fmt_obj.strip():
+        raise InspectionError("Missing video stream pix_fmt")
+    pix_fmt = pix_fmt_obj.strip()
+    grid, pix_bit_depth = _lookup_pixel_format_grid(ffprobe_bin, pix_fmt)
+    if pix_bit_depth > 8:
+        raise InspectionError(
+            f"Pixel format {pix_fmt!r} bit depth {pix_bit_depth} exceeds 8-bit SDR envelope"
+        )
+    if width % grid.x_step != 0 or height % grid.y_step != 0:
+        raise InspectionError(
+            f"Source dimensions {width}x{height} are not aligned to chroma grid "
+            f"{grid.x_step}x{grid.y_step} for {pix_fmt!r}"
+        )
+
+    raw_bprs = video.get("bits_per_raw_sample")
+    bits_raw: int | None = None
+    if raw_bprs is not None and str(raw_bprs).strip() not in {"", "N/A"}:
+        try:
+            bits_raw = int(str(raw_bprs))
+        except ValueError as exc:
+            raise InspectionError(f"Invalid bits_per_raw_sample: {raw_bprs!r}") from exc
+        if bits_raw > 8:
+            raise InspectionError(
+                f"Video bit depth bits_per_raw_sample={bits_raw} exceeds 8-bit SDR envelope"
+            )
+
+    stream_sar = _parse_ratio(video.get("sample_aspect_ratio"), separator=":")
+    if stream_sar is None:
+        raise InspectionError(
+            f"Missing or non-positive stream sample_aspect_ratio: "
+            f"{video.get('sample_aspect_ratio')!r}"
+        )
+    stream_dar = _parse_ratio(video.get("display_aspect_ratio"), separator=":")
+    computed_dar = Fraction(width, height) * stream_sar
+    if stream_dar is not None:
+        # Container DAR labels may be rounded slightly when non-standard, reject clear contradiction
+        rel_diff = abs(stream_dar - computed_dar) / computed_dar
+        if rel_diff > Fraction(1, 200):
+            raise InspectionError(
+                f"Conflicting stream display_aspect_ratio {stream_dar} vs "
+                f"width*SAR/height {computed_dar}"
+            )
+
+    frame_rate = _parse_ratio(video.get("r_frame_rate"), separator="/")
+    if frame_rate is None:
+        raise InspectionError(f"Missing or invalid r_frame_rate: {video.get('r_frame_rate')!r}")
+    time_base = _parse_ratio(video.get("time_base"), separator="/")
+    if time_base is None:
+        raise InspectionError(f"Missing or invalid stream time_base: {video.get('time_base')!r}")
+
+    stream_color = _extract_color(video, bits_raw=bits_raw)
+
+    # Decode all frames in presentation order to prove progressive, SDR, geometry, and CFR
+    frame_info = _run_ffprobe(
+        ffprobe_bin,
+        ["-select_streams", str(stream_index), "-show_frames", str(path)],
+    )
+    raw_frames = frame_info.get("frames")
+    if not isinstance(raw_frames, list) or not raw_frames:
+        raise InspectionError(f"Video stream {stream_index} decoded 0 frames")
+
+    pts_times: list[Fraction] = []
+    frame_color_baseline: ColorInterpretation | None = None
+    for idx, raw_frame in enumerate(cast(list[object], raw_frames)):
+        if not isinstance(raw_frame, Mapping):
+            raise InspectionError(f"Malformed decoded frame entry at index {idx}")
+        frame = cast(Mapping[str, object], raw_frame)
+        _check_no_rotation(frame, context=f"frame {idx}")
+        _check_sdr(frame, context=f"frame {idx}")
+
+        if int(str(frame.get("interlaced_frame", 0))) != 0:
+            raise InspectionError(f"Decoded frame {idx} is interlaced")
+        if int(str(frame.get("repeat_pict", 0))) != 0:
+            raise InspectionError(f"Decoded frame {idx} has repeat_pict != 0 (telecine/VFR)")
+
+        f_w = frame.get("width")
+        f_h = frame.get("height")
+        if f_w != width or f_h != height:
+            raise InspectionError(
+                f"Frame {idx} dimensions {f_w!r}x{f_h!r} conflict with stream {width}x{height}"
+            )
+        f_pix = str(frame.get("pix_fmt", "")).strip()
+        if f_pix and f_pix != pix_fmt:
+            raise InspectionError(
+                f"Frame {idx} pix_fmt {f_pix!r} conflicts with stream {pix_fmt!r}"
+            )
+        f_sar = _parse_ratio(frame.get("sample_aspect_ratio"), separator=":")
+        if f_sar is not None and f_sar != stream_sar:
+            raise InspectionError(f"Frame {idx} SAR {f_sar} conflicts with stream SAR {stream_sar}")
+
+        f_color = _extract_color(frame, bits_raw=bits_raw)
+        if frame_color_baseline is None:
+            frame_color_baseline = f_color
+        elif (
+            f_color.color_range != frame_color_baseline.color_range
+            or f_color.color_primaries != frame_color_baseline.color_primaries
+            or f_color.color_transfer != frame_color_baseline.color_transfer
+            or f_color.color_space != frame_color_baseline.color_space
+            or f_color.chroma_location != frame_color_baseline.chroma_location
+        ):
+            raise InspectionError(f"Color metadata changed mid-stream at frame {idx}")
+
+        pts_time = _parse_optional_time(
+            frame.get("pts_time")
+            if frame.get("pts_time") is not None
+            else frame.get("best_effort_timestamp_time")
+        )
+        if pts_time is None:
+            raise InspectionError(f"Decoded frame {idx} lacks presentation timestamp")
+        if pts_times and pts_time <= pts_times[-1]:
+            raise InspectionError(
+                f"Non-increasing presentation timestamp at frame {idx}: "
+                f"{pts_time} <= {pts_times[-1]}"
+            )
+        pts_times.append(pts_time)
+
+    # Check CFR against quantization tolerance (2 ticks, min 1ms tick)
+    tolerance = 2 * max(time_base, Fraction(1, 1000))
+    t0 = pts_times[0]
+    for idx, t_k in enumerate(pts_times):
+        expected = t0 + Fraction(idx, 1) / frame_rate
+        if abs(t_k - expected) > tolerance:
+            raise InspectionError(
+                f"Variable frame rate detected at presentation frame {idx}: "
+                f"pts={float(t_k):.6f}s, expected {float(expected):.6f}s "
+                f"(rate={frame_rate}, tol={float(tolerance):.6f}s)"
+            )
+
+    assert frame_color_baseline is not None
+    merged_color = ColorInterpretation(
+        color_range=_merge_strict_tag(
+            stream_color.color_range, frame_color_baseline.color_range, name="color_range"
+        ),
+        color_primaries=_merge_strict_tag(
+            stream_color.color_primaries,
+            frame_color_baseline.color_primaries,
+            name="color_primaries",
+        ),
+        color_transfer=_merge_strict_tag(
+            stream_color.color_transfer,
+            frame_color_baseline.color_transfer,
+            name="color_transfer",
+        ),
+        color_space=_merge_strict_tag(
+            stream_color.color_space, frame_color_baseline.color_space, name="color_space"
+        ),
+        chroma_location=_merge_strict_tag(
+            stream_color.chroma_location,
+            frame_color_baseline.chroma_location,
+            name="chroma_location",
+        ),
+        bits_per_raw_sample=bits_raw,
+    )
+
+    return InspectedSource(
+        path=path,
+        source_identity=source_id,
+        stream_identity=stream_id,
+        source_geometry=SourceGeometry(
+            stored_width=width,
+            stored_height=height,
+            sar=stream_sar,
+            frame_count=len(pts_times),
+            grid=grid,
+        ),
+        pix_fmt=pix_fmt,
+        frame_rate=frame_rate,
+        time_base=time_base,
+        video_start_time=t0,
+        format_start_time=format_start,
+        frame_pts_times=tuple(pts_times),
+        color=merged_color,
+        streams=inventory,
+        chapters=_parse_chapters(container_info.get("chapters")),
+    )

@@ -1,0 +1,822 @@
+"""Versioned, source-bound, display-space crop plan contract and model-free validation."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from fractions import Fraction
+from pathlib import Path
+from typing import Final, NoReturn, cast
+
+from facescope.errors import PlanValidationError, PlanVersionError, SourceMismatchError
+from facescope.rationals import (
+    encode_rational,
+    parse_rational,
+    require_non_negative_int,
+    require_non_negative_rational,
+    require_positive_int,
+    require_positive_rational,
+    require_strict_int,
+)
+
+PLAN_SCHEMA_VERSION: Final[int] = 1
+_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+class ShotStrategy(StrEnum):
+    """Reframing strategy recorded per shot."""
+
+    STATIC = "static"
+
+
+class CropReason(StrEnum):
+    """Explainable decision category for a shot's chosen static crop."""
+
+    CENTERED_NO_FACES = "centered_no_faces"
+    ALL_FACES_RETAINED = "all_faces_retained"
+    INFEASIBLE_BEST_RETENTION = "infeasible_best_retention"
+
+
+@dataclass(frozen=True, slots=True)
+class GridSpec:
+    """Alignment step constraints in stored pixels."""
+
+    x_step: int
+    y_step: int
+
+
+@dataclass(frozen=True, slots=True)
+class SourceIdentity:
+    """Content-based source file identity, independent of filename or path."""
+
+    content_sha256: str
+    byte_size: int
+
+
+@dataclass(frozen=True, slots=True)
+class StreamIdentity:
+    """Selected video stream identity within the source container."""
+
+    stream_index: int
+    codec_name: str
+    track_uid: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SourceGeometry:
+    """Validated source raster dimensions, SAR, frame count, and chroma alignment grid."""
+
+    stored_width: int
+    stored_height: int
+    sar: Fraction
+    frame_count: int
+    grid: GridSpec
+
+    @property
+    def display_width(self) -> Fraction:
+        """Exact display width in stored-row units (stored_width * SAR)."""
+        return Fraction(self.stored_width, 1) * self.sar
+
+    @property
+    def display_height(self) -> Fraction:
+        """Exact display height in stored-row units (equals stored_height)."""
+        return Fraction(self.stored_height, 1)
+
+    @property
+    def dar(self) -> Fraction:
+        """Exact display aspect ratio (display_width / display_height)."""
+        return self.display_width / self.display_height
+
+
+@dataclass(frozen=True, slots=True)
+class TargetSpec:
+    """Target display aspect ratio and legal square-pixel output raster."""
+
+    dar: Fraction
+    output_width: int
+    output_height: int
+    grid: GridSpec
+
+
+@dataclass(frozen=True, slots=True)
+class AppliedRect:
+    """Half-open display-space crop edges [left, right) x [top, bottom) after alignment."""
+
+    left: Fraction
+    top: Fraction
+    right: Fraction
+    bottom: Fraction
+
+    @property
+    def width(self) -> Fraction:
+        """Exact display width of the crop."""
+        return self.right - self.left
+
+    @property
+    def height(self) -> Fraction:
+        """Exact display height of the crop."""
+        return self.bottom - self.top
+
+
+@dataclass(frozen=True, slots=True)
+class ProtectedRegionEvidence:
+    """Observed face bounding box in display space with shot-local weight and confidence."""
+
+    frame_index: int
+    track_id: int
+    left: Fraction
+    top: Fraction
+    right: Fraction
+    bottom: Fraction
+    weight: Fraction
+    confidence: Fraction
+
+
+@dataclass(frozen=True, slots=True)
+class ClippedObservation:
+    """Per-observation clipping report when no aligned crop retains all protected regions."""
+
+    frame_index: int
+    track_id: int
+    retained_fraction: Fraction
+    weight: Fraction
+
+
+@dataclass(frozen=True, slots=True)
+class ShotPlan:
+    """Static framing decision for one nonempty half-open presentation frame range."""
+
+    start_frame: int
+    end_frame_exclusive: int
+    strategy: ShotStrategy
+    crop: AppliedRect
+    reason: CropReason
+    protected_regions: tuple[ProtectedRegionEvidence, ...] = ()
+    clipped_observations: tuple[ClippedObservation, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CropPlan:
+    """Versioned, source-bound crop plan ready for validation and single-pass replay."""
+
+    schema_version: int
+    source: SourceIdentity
+    stream: StreamIdentity
+    source_geometry: SourceGeometry
+    target: TargetSpec
+    shots: tuple[ShotPlan, ...]
+
+
+def compute_source_identity(source_path: str | os.PathLike[str]) -> SourceIdentity:
+    """Compute a content-addressed SourceIdentity for an existing non-empty file."""
+    path = Path(source_path)
+    with path.open("rb") as handle:
+        byte_size = os.fstat(handle.fileno()).st_size
+        if byte_size <= 0:
+            raise PlanValidationError(f"Source file is empty: {path}")
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    return SourceIdentity(content_sha256=f"sha256:{digest}", byte_size=byte_size)
+
+
+def _validate_grid(grid: GridSpec, *, prefix: str) -> None:
+    require_positive_int(grid.x_step, field=f"{prefix}.x_step")
+    require_positive_int(grid.y_step, field=f"{prefix}.y_step")
+
+
+def _validate_non_empty_token(raw: object, *, field: str) -> str:
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        raise PlanValidationError(f"{field} must be a non-empty trimmed string")
+    return raw
+
+
+def _validate_source_identity(source: SourceIdentity) -> None:
+    raw_sha = cast(object, source.content_sha256)
+    if not isinstance(raw_sha, str) or not _SHA256_RE.match(raw_sha):
+        raise PlanValidationError(
+            "source.content_sha256 must match 'sha256:<64 lowercase hex chars>'"
+        )
+    require_positive_int(source.byte_size, field="source.byte_size")
+
+
+def _validate_stream_identity(stream: StreamIdentity) -> None:
+    require_non_negative_int(stream.stream_index, field="stream.stream_index")
+    _validate_non_empty_token(stream.codec_name, field="stream.codec_name")
+    if stream.track_uid is not None:
+        _validate_non_empty_token(stream.track_uid, field="stream.track_uid")
+
+
+def _validate_source_geometry(geom: SourceGeometry) -> None:
+    w = require_positive_int(geom.stored_width, field="source_geometry.stored_width")
+    h = require_positive_int(geom.stored_height, field="source_geometry.stored_height")
+    require_positive_rational(geom.sar, field="source_geometry.sar")
+    require_positive_int(geom.frame_count, field="source_geometry.frame_count")
+    _validate_grid(geom.grid, prefix="source_geometry.grid")
+    if w % geom.grid.x_step != 0:
+        raise PlanValidationError(
+            f"source_geometry.stored_width ({w}) must be divisible by "
+            f"source_geometry.grid.x_step ({geom.grid.x_step})"
+        )
+    if h % geom.grid.y_step != 0:
+        raise PlanValidationError(
+            f"source_geometry.stored_height ({h}) must be divisible by "
+            f"source_geometry.grid.y_step ({geom.grid.y_step})"
+        )
+
+
+def _validate_target(target: TargetSpec, source_geom: SourceGeometry) -> None:
+    dar = require_positive_rational(target.dar, field="target.dar")
+    out_w = require_positive_int(target.output_width, field="target.output_width")
+    out_h = require_positive_int(target.output_height, field="target.output_height")
+    _validate_grid(target.grid, prefix="target.grid")
+    if out_w % target.grid.x_step != 0:
+        raise PlanValidationError(
+            f"target.output_width ({out_w}) must be divisible by "
+            f"target.grid.x_step ({target.grid.x_step})"
+        )
+    if out_h % target.grid.y_step != 0:
+        raise PlanValidationError(
+            f"target.output_height ({out_h}) must be divisible by "
+            f"target.grid.y_step ({target.grid.y_step})"
+        )
+    if Fraction(out_w, out_h) != dar:
+        raise PlanValidationError(
+            f"target raster {out_w}x{out_h} does not match exact target.dar {encode_rational(dar)}"
+        )
+    if dar < source_geom.dar:
+        raise PlanValidationError(
+            f"target.dar ({encode_rational(dar)}) cannot be narrower than "
+            f"source DAR ({encode_rational(source_geom.dar)})"
+        )
+
+
+def _validate_applied_rect(
+    rect: AppliedRect,
+    *,
+    source_geom: SourceGeometry,
+    target: TargetSpec,
+    prefix: str,
+) -> None:
+    left = parse_rational(rect.left, field=f"{prefix}.left")
+    top = parse_rational(rect.top, field=f"{prefix}.top")
+    right = parse_rational(rect.right, field=f"{prefix}.right")
+    bottom = parse_rational(rect.bottom, field=f"{prefix}.bottom")
+
+    if left != Fraction(0, 1) or right != source_geom.display_width:
+        raise PlanValidationError(
+            f"{prefix} must cover full display width [0/1, "
+            f"{encode_rational(source_geom.display_width)}), got "
+            f"[{encode_rational(left)}, {encode_rational(right)})"
+        )
+    stored_left = left / source_geom.sar
+    stored_right = right / source_geom.sar
+    if stored_left.denominator != 1 or stored_right.denominator != 1:
+        raise PlanValidationError(
+            f"{prefix} horizontal edges do not map to integral stored columns"
+        )
+    if (
+        stored_left.numerator % source_geom.grid.x_step != 0
+        or (stored_right.numerator - stored_left.numerator) % source_geom.grid.x_step != 0
+    ):
+        raise PlanValidationError(
+            f"{prefix} horizontal stored columns are not aligned to "
+            f"x_step={source_geom.grid.x_step}"
+        )
+
+    if top.denominator != 1 or bottom.denominator != 1:
+        raise PlanValidationError(f"{prefix} vertical edges must be exact integer stored rows")
+    top_row = top.numerator
+    bottom_row = bottom.numerator
+    if not (0 <= top_row < bottom_row <= source_geom.stored_height):
+        raise PlanValidationError(
+            f"{prefix} vertical edges [{top_row}, {bottom_row}) out of bounds "
+            f"[0, {source_geom.stored_height}]"
+        )
+    y_step = source_geom.grid.y_step
+    if top_row % y_step != 0 or (bottom_row - top_row) % y_step != 0:
+        raise PlanValidationError(
+            f"{prefix} vertical edges [{top_row}, {bottom_row}) are not aligned to y_step={y_step}"
+        )
+
+    crop_height = bottom_row - top_row
+    if target.dar == source_geom.dar:
+        if top_row != 0 or bottom_row != source_geom.stored_height:
+            raise PlanValidationError(
+                f"{prefix} must keep full frame [0, {source_geom.stored_height}) when "
+                "target DAR equals source DAR"
+            )
+    else:
+        ideal_height = source_geom.display_width / target.dar
+        if ideal_height >= y_step:
+            if abs(Fraction(crop_height, 1) - ideal_height) >= y_step:
+                raise PlanValidationError(
+                    f"{prefix} height {crop_height} is not near ideal height "
+                    f"{encode_rational(ideal_height)} under y_step={y_step}"
+                )
+        elif crop_height != y_step:
+            raise PlanValidationError(
+                f"{prefix} height {crop_height} must equal minimum grid step {y_step}"
+            )
+
+
+def _validate_shot(
+    shot: ShotPlan,
+    *,
+    index: int,
+    expected_start: int,
+    source_geom: SourceGeometry,
+    target: TargetSpec,
+) -> int:
+    prefix = f"shots[{index}]"
+    start = require_non_negative_int(shot.start_frame, field=f"{prefix}.start_frame")
+    end = require_positive_int(shot.end_frame_exclusive, field=f"{prefix}.end_frame_exclusive")
+    if start >= end:
+        raise PlanValidationError(
+            f"{prefix} range [{start}, {end}) must be nonempty (start_frame < end_frame_exclusive)"
+        )
+    if start != expected_start:
+        raise PlanValidationError(
+            f"{prefix}.start_frame expected {expected_start}, got {start} (gap or overlap)"
+        )
+    if end > source_geom.frame_count:
+        raise PlanValidationError(
+            f"{prefix}.end_frame_exclusive ({end}) exceeds frame_count ({source_geom.frame_count})"
+        )
+    if shot.strategy != ShotStrategy.STATIC:
+        raise PlanValidationError(f"{prefix}.strategy must be 'static', got {shot.strategy!r}")
+    raw_reason = cast(object, shot.reason)
+    if not isinstance(raw_reason, CropReason):
+        raise PlanValidationError(f"{prefix}.reason must be a CropReason, got {raw_reason!r}")
+
+    _validate_applied_rect(
+        shot.crop,
+        source_geom=source_geom,
+        target=target,
+        prefix=f"{prefix}.crop",
+    )
+
+    for reg_idx, reg in enumerate(shot.protected_regions):
+        reg_prefix = f"{prefix}.protected_regions[{reg_idx}]"
+        f_idx = require_non_negative_int(reg.frame_index, field=f"{reg_prefix}.frame_index")
+        if not (start <= f_idx < end):
+            raise PlanValidationError(
+                f"{reg_prefix}.frame_index ({f_idx}) outside shot range [{start}, {end})"
+            )
+        require_non_negative_int(reg.track_id, field=f"{reg_prefix}.track_id")
+        r_left = require_non_negative_rational(reg.left, field=f"{reg_prefix}.left")
+        r_top = require_non_negative_rational(reg.top, field=f"{reg_prefix}.top")
+        r_right = require_positive_rational(reg.right, field=f"{reg_prefix}.right")
+        r_bottom = require_positive_rational(reg.bottom, field=f"{reg_prefix}.bottom")
+        if r_left >= r_right or r_right > source_geom.display_width:
+            raise PlanValidationError(f"{reg_prefix} horizontal bounds out of display width")
+        if r_top >= r_bottom or r_bottom > source_geom.display_height:
+            raise PlanValidationError(f"{reg_prefix} vertical bounds out of display height")
+        require_positive_rational(reg.weight, field=f"{reg_prefix}.weight")
+        conf = require_positive_rational(reg.confidence, field=f"{reg_prefix}.confidence")
+        if conf > 1:
+            raise PlanValidationError(
+                f"{reg_prefix}.confidence must be <= 1, got {encode_rational(conf)}"
+            )
+
+    for clip_idx, clip in enumerate(shot.clipped_observations):
+        clip_prefix = f"{prefix}.clipped_observations[{clip_idx}]"
+        c_idx = require_non_negative_int(clip.frame_index, field=f"{clip_prefix}.frame_index")
+        if not (start <= c_idx < end):
+            raise PlanValidationError(
+                f"{clip_prefix}.frame_index ({c_idx}) outside shot range [{start}, {end})"
+            )
+        require_non_negative_int(clip.track_id, field=f"{clip_prefix}.track_id")
+        retained = require_non_negative_rational(
+            clip.retained_fraction,
+            field=f"{clip_prefix}.retained_fraction",
+        )
+        if retained >= 1:
+            raise PlanValidationError(
+                f"{clip_prefix}.retained_fraction must be < 1 for clipped observations"
+            )
+        require_positive_rational(clip.weight, field=f"{clip_prefix}.weight")
+
+    if shot.reason == CropReason.CENTERED_NO_FACES and shot.protected_regions:
+        raise PlanValidationError(
+            f"{prefix} with reason 'centered_no_faces' cannot carry protected_regions"
+        )
+    if shot.reason != CropReason.INFEASIBLE_BEST_RETENTION and shot.clipped_observations:
+        raise PlanValidationError(
+            f"{prefix} with reason {shot.reason.value!r} cannot carry clipped_observations"
+        )
+
+    return end
+
+
+def validate_crop_plan(plan: CropPlan) -> None:
+    """Validate version, identities, geometry, complete frame coverage, and rectangles."""
+    raw_version = cast(object, plan.schema_version)
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+        raise PlanVersionError(
+            f"schema_version must be integer {PLAN_SCHEMA_VERSION}, "
+            f"got {type(raw_version).__name__}"
+        )
+    if raw_version != PLAN_SCHEMA_VERSION:
+        raise PlanVersionError(
+            f"Unsupported crop plan schema_version {raw_version}; expected {PLAN_SCHEMA_VERSION}"
+        )
+
+    _validate_source_identity(plan.source)
+    _validate_stream_identity(plan.stream)
+    _validate_source_geometry(plan.source_geometry)
+    _validate_target(plan.target, plan.source_geometry)
+
+    if not plan.shots:
+        raise PlanValidationError("shots must contain at least one shot covering [0, frame_count)")
+
+    expected_start = 0
+    for idx, shot in enumerate(plan.shots):
+        expected_start = _validate_shot(
+            shot,
+            index=idx,
+            expected_start=expected_start,
+            source_geom=plan.source_geometry,
+            target=plan.target,
+        )
+
+    if expected_start != plan.source_geometry.frame_count:
+        raise PlanValidationError(
+            f"shots cover [0, {expected_start}), incomplete for "
+            f"frame_count={plan.source_geometry.frame_count}"
+        )
+
+
+def validate_plan_for_source(
+    plan: CropPlan,
+    source_path: str | os.PathLike[str],
+    *,
+    stream: StreamIdentity | None = None,
+) -> None:
+    """Validate a crop plan and confirm it matches the source file bytes and optional stream."""
+    validate_crop_plan(plan)
+    try:
+        actual_source = compute_source_identity(source_path)
+    except OSError as exc:
+        raise SourceMismatchError(f"Unable to read source file {source_path!s}: {exc}") from exc
+    if actual_source != plan.source:
+        raise SourceMismatchError(
+            f"Source content mismatch: plan expects {plan.source.content_sha256} "
+            f"({plan.source.byte_size} bytes), got {actual_source.content_sha256} "
+            f"({actual_source.byte_size} bytes)"
+        )
+    if stream is not None and stream != plan.stream:
+        raise SourceMismatchError(
+            f"Selected stream mismatch: plan expects {plan.stream}, got {stream}"
+        )
+
+
+def _grid_to_dict(grid: GridSpec) -> dict[str, int]:
+    return {"x_step": grid.x_step, "y_step": grid.y_step}
+
+
+def plan_to_dict(plan: CropPlan) -> dict[str, object]:
+    """Validate and serialize a CropPlan into canonical JSON-compatible primitives."""
+    validate_crop_plan(plan)
+    stream_dict: dict[str, object] = {
+        "stream_index": plan.stream.stream_index,
+        "codec_name": plan.stream.codec_name,
+    }
+    if plan.stream.track_uid is not None:
+        stream_dict["track_uid"] = plan.stream.track_uid
+
+    shots_list: list[dict[str, object]] = []
+    for shot in plan.shots:
+        shot_dict: dict[str, object] = {
+            "start_frame": shot.start_frame,
+            "end_frame_exclusive": shot.end_frame_exclusive,
+            "strategy": shot.strategy.value,
+            "crop": {
+                "left": encode_rational(shot.crop.left),
+                "top": encode_rational(shot.crop.top),
+                "right": encode_rational(shot.crop.right),
+                "bottom": encode_rational(shot.crop.bottom),
+            },
+            "reason": shot.reason.value,
+        }
+        if shot.protected_regions:
+            shot_dict["protected_regions"] = [
+                {
+                    "frame_index": reg.frame_index,
+                    "track_id": reg.track_id,
+                    "left": encode_rational(reg.left),
+                    "top": encode_rational(reg.top),
+                    "right": encode_rational(reg.right),
+                    "bottom": encode_rational(reg.bottom),
+                    "weight": encode_rational(reg.weight),
+                    "confidence": encode_rational(reg.confidence),
+                }
+                for reg in shot.protected_regions
+            ]
+        if shot.clipped_observations:
+            shot_dict["clipped_observations"] = [
+                {
+                    "frame_index": clip.frame_index,
+                    "track_id": clip.track_id,
+                    "retained_fraction": encode_rational(clip.retained_fraction),
+                    "weight": encode_rational(clip.weight),
+                }
+                for clip in shot.clipped_observations
+            ]
+        shots_list.append(shot_dict)
+
+    return {
+        "schema_version": plan.schema_version,
+        "source": {
+            "content_sha256": plan.source.content_sha256,
+            "byte_size": plan.source.byte_size,
+        },
+        "stream": stream_dict,
+        "source_geometry": {
+            "stored_width": plan.source_geometry.stored_width,
+            "stored_height": plan.source_geometry.stored_height,
+            "sar": encode_rational(plan.source_geometry.sar),
+            "frame_count": plan.source_geometry.frame_count,
+            "grid": _grid_to_dict(plan.source_geometry.grid),
+        },
+        "target": {
+            "dar": encode_rational(plan.target.dar),
+            "output_width": plan.target.output_width,
+            "output_height": plan.target.output_height,
+            "grid": _grid_to_dict(plan.target.grid),
+        },
+        "shots": shots_list,
+    }
+
+
+def _require_mapping(
+    raw: object,
+    *,
+    field: str,
+    allowed_keys: frozenset[str],
+    required_keys: frozenset[str],
+) -> Mapping[str, object]:
+    if not isinstance(raw, Mapping):
+        raise PlanValidationError(f"{field} must be a JSON object, got {type(raw).__name__}")
+    raw_map = cast(Mapping[object, object], raw)
+    keys: set[str] = set()
+    for key in raw_map:
+        if not isinstance(key, str):
+            raise PlanValidationError(f"{field} contains non-string key {key!r}")
+        keys.add(key)
+    missing = sorted(required_keys - keys)
+    if missing:
+        raise PlanValidationError(f"{field} missing required keys: {', '.join(missing)}")
+    extra = sorted(keys - allowed_keys)
+    if extra:
+        raise PlanValidationError(f"{field} contains unexpected keys: {', '.join(extra)}")
+    return cast(Mapping[str, object], raw_map)
+
+
+def _require_list(raw: object, *, field: str) -> list[object]:
+    if not isinstance(raw, list):
+        raise PlanValidationError(f"{field} must be a JSON array, got {type(raw).__name__}")
+    return cast(list[object], raw)
+
+
+def _parse_grid(raw: object, *, field: str) -> GridSpec:
+    obj = _require_mapping(
+        raw,
+        field=field,
+        allowed_keys=frozenset({"x_step", "y_step"}),
+        required_keys=frozenset({"x_step", "y_step"}),
+    )
+    return GridSpec(
+        x_step=require_positive_int(obj["x_step"], field=f"{field}.x_step"),
+        y_step=require_positive_int(obj["y_step"], field=f"{field}.y_step"),
+    )
+
+
+def _parse_protected_region(raw: object, *, field: str) -> ProtectedRegionEvidence:
+    keys = frozenset(
+        {"frame_index", "track_id", "left", "top", "right", "bottom", "weight", "confidence"}
+    )
+    obj = _require_mapping(raw, field=field, allowed_keys=keys, required_keys=keys)
+    return ProtectedRegionEvidence(
+        frame_index=require_non_negative_int(obj["frame_index"], field=f"{field}.frame_index"),
+        track_id=require_non_negative_int(obj["track_id"], field=f"{field}.track_id"),
+        left=require_non_negative_rational(obj["left"], field=f"{field}.left"),
+        top=require_non_negative_rational(obj["top"], field=f"{field}.top"),
+        right=require_positive_rational(obj["right"], field=f"{field}.right"),
+        bottom=require_positive_rational(obj["bottom"], field=f"{field}.bottom"),
+        weight=require_positive_rational(obj["weight"], field=f"{field}.weight"),
+        confidence=require_positive_rational(obj["confidence"], field=f"{field}.confidence"),
+    )
+
+
+def _parse_clipped_observation(raw: object, *, field: str) -> ClippedObservation:
+    keys = frozenset({"frame_index", "track_id", "retained_fraction", "weight"})
+    obj = _require_mapping(raw, field=field, allowed_keys=keys, required_keys=keys)
+    return ClippedObservation(
+        frame_index=require_non_negative_int(obj["frame_index"], field=f"{field}.frame_index"),
+        track_id=require_non_negative_int(obj["track_id"], field=f"{field}.track_id"),
+        retained_fraction=require_non_negative_rational(
+            obj["retained_fraction"], field=f"{field}.retained_fraction"
+        ),
+        weight=require_positive_rational(obj["weight"], field=f"{field}.weight"),
+    )
+
+
+def plan_from_dict(raw: object) -> CropPlan:
+    """Deserialize and validate a CropPlan from decoded JSON objects."""
+    if not isinstance(raw, Mapping):
+        raise PlanValidationError(f"CropPlan root must be a JSON object, got {type(raw).__name__}")
+    raw_root = cast(Mapping[object, object], raw)
+    if "schema_version" not in raw_root:
+        raise PlanVersionError("Missing required 'schema_version'")
+    raw_version = raw_root["schema_version"]
+    if isinstance(raw_version, bool) or not isinstance(raw_version, int):
+        raise PlanVersionError(
+            f"schema_version must be integer {PLAN_SCHEMA_VERSION}, "
+            f"got {type(raw_version).__name__}"
+        )
+    if raw_version != PLAN_SCHEMA_VERSION:
+        raise PlanVersionError(
+            f"Unsupported crop plan schema_version {raw_version}; expected {PLAN_SCHEMA_VERSION}"
+        )
+
+    root_keys = frozenset(
+        {"schema_version", "source", "stream", "source_geometry", "target", "shots"}
+    )
+    root = _require_mapping(raw_root, field="plan", allowed_keys=root_keys, required_keys=root_keys)
+
+    src_keys = frozenset({"content_sha256", "byte_size"})
+    src_obj = _require_mapping(
+        root["source"], field="source", allowed_keys=src_keys, required_keys=src_keys
+    )
+    raw_sha = src_obj["content_sha256"]
+    if not isinstance(raw_sha, str):
+        raise PlanValidationError("source.content_sha256 must be a string")
+    source = SourceIdentity(
+        content_sha256=raw_sha,
+        byte_size=require_positive_int(src_obj["byte_size"], field="source.byte_size"),
+    )
+
+    stream_obj = _require_mapping(
+        root["stream"],
+        field="stream",
+        allowed_keys=frozenset({"stream_index", "codec_name", "track_uid"}),
+        required_keys=frozenset({"stream_index", "codec_name"}),
+    )
+    raw_codec = stream_obj["codec_name"]
+    if not isinstance(raw_codec, str):
+        raise PlanValidationError("stream.codec_name must be a string")
+    raw_uid = stream_obj.get("track_uid")
+    if raw_uid is not None and not isinstance(raw_uid, str):
+        raise PlanValidationError("stream.track_uid must be a string or null")
+    stream = StreamIdentity(
+        stream_index=require_non_negative_int(
+            stream_obj["stream_index"], field="stream.stream_index"
+        ),
+        codec_name=raw_codec,
+        track_uid=raw_uid,
+    )
+
+    geom_keys = frozenset({"stored_width", "stored_height", "sar", "frame_count", "grid"})
+    geom_obj = _require_mapping(
+        root["source_geometry"],
+        field="source_geometry",
+        allowed_keys=geom_keys,
+        required_keys=geom_keys,
+    )
+    source_geometry = SourceGeometry(
+        stored_width=require_positive_int(
+            geom_obj["stored_width"], field="source_geometry.stored_width"
+        ),
+        stored_height=require_positive_int(
+            geom_obj["stored_height"], field="source_geometry.stored_height"
+        ),
+        sar=require_positive_rational(geom_obj["sar"], field="source_geometry.sar"),
+        frame_count=require_positive_int(
+            geom_obj["frame_count"], field="source_geometry.frame_count"
+        ),
+        grid=_parse_grid(geom_obj["grid"], field="source_geometry.grid"),
+    )
+
+    tgt_keys = frozenset({"dar", "output_width", "output_height", "grid"})
+    tgt_obj = _require_mapping(
+        root["target"], field="target", allowed_keys=tgt_keys, required_keys=tgt_keys
+    )
+    target = TargetSpec(
+        dar=require_positive_rational(tgt_obj["dar"], field="target.dar"),
+        output_width=require_positive_int(tgt_obj["output_width"], field="target.output_width"),
+        output_height=require_positive_int(tgt_obj["output_height"], field="target.output_height"),
+        grid=_parse_grid(tgt_obj["grid"], field="target.grid"),
+    )
+
+    raw_shots = _require_list(root["shots"], field="shots")
+    shots: list[ShotPlan] = []
+    shot_req = frozenset({"start_frame", "end_frame_exclusive", "strategy", "crop", "reason"})
+    shot_allowed = shot_req | frozenset({"protected_regions", "clipped_observations"})
+    rect_keys = frozenset({"left", "top", "right", "bottom"})
+    for idx, raw_shot in enumerate(raw_shots):
+        s_field = f"shots[{idx}]"
+        s_obj = _require_mapping(
+            raw_shot, field=s_field, allowed_keys=shot_allowed, required_keys=shot_req
+        )
+        raw_strategy = s_obj["strategy"]
+        if not isinstance(raw_strategy, str):
+            raise PlanValidationError(f"{s_field}.strategy must be a string")
+        try:
+            strategy = ShotStrategy(raw_strategy)
+        except ValueError as exc:
+            raise PlanValidationError(f"{s_field}.strategy unsupported: {raw_strategy!r}") from exc
+
+        raw_reason = s_obj["reason"]
+        if not isinstance(raw_reason, str):
+            raise PlanValidationError(f"{s_field}.reason must be a string")
+        try:
+            reason = CropReason(raw_reason)
+        except ValueError as exc:
+            raise PlanValidationError(f"{s_field}.reason unknown: {raw_reason!r}") from exc
+
+        c_obj = _require_mapping(
+            s_obj["crop"],
+            field=f"{s_field}.crop",
+            allowed_keys=rect_keys,
+            required_keys=rect_keys,
+        )
+        crop = AppliedRect(
+            left=parse_rational(c_obj["left"], field=f"{s_field}.crop.left"),
+            top=parse_rational(c_obj["top"], field=f"{s_field}.crop.top"),
+            right=parse_rational(c_obj["right"], field=f"{s_field}.crop.right"),
+            bottom=parse_rational(c_obj["bottom"], field=f"{s_field}.crop.bottom"),
+        )
+
+        regions: list[ProtectedRegionEvidence] = []
+        if "protected_regions" in s_obj:
+            for reg_idx, raw_reg in enumerate(
+                _require_list(s_obj["protected_regions"], field=f"{s_field}.protected_regions")
+            ):
+                regions.append(
+                    _parse_protected_region(
+                        raw_reg, field=f"{s_field}.protected_regions[{reg_idx}]"
+                    )
+                )
+
+        clipped: list[ClippedObservation] = []
+        if "clipped_observations" in s_obj:
+            for clip_idx, raw_clip in enumerate(
+                _require_list(
+                    s_obj["clipped_observations"], field=f"{s_field}.clipped_observations"
+                )
+            ):
+                clipped.append(
+                    _parse_clipped_observation(
+                        raw_clip, field=f"{s_field}.clipped_observations[{clip_idx}]"
+                    )
+                )
+
+        shots.append(
+            ShotPlan(
+                start_frame=require_non_negative_int(
+                    s_obj["start_frame"], field=f"{s_field}.start_frame"
+                ),
+                end_frame_exclusive=require_positive_int(
+                    s_obj["end_frame_exclusive"], field=f"{s_field}.end_frame_exclusive"
+                ),
+                strategy=strategy,
+                crop=crop,
+                reason=reason,
+                protected_regions=tuple(regions),
+                clipped_observations=tuple(clipped),
+            )
+        )
+
+    plan = CropPlan(
+        schema_version=require_strict_int(raw_version, field="schema_version"),
+        source=source,
+        stream=stream,
+        source_geometry=source_geometry,
+        target=target,
+        shots=tuple(shots),
+    )
+    validate_crop_plan(plan)
+    return plan
+
+
+def dump_plan_json(plan: CropPlan, *, indent: int | None = 2) -> str:
+    """Serialize a validated CropPlan to canonical JSON text."""
+    payload = plan_to_dict(plan)
+    return json.dumps(payload, indent=indent)
+
+
+def _reject_json_constant(token: str) -> NoReturn:
+    raise PlanValidationError(f"Invalid non-standard JSON constant: {token}")
+
+
+def load_plan_json(raw_json: str | bytes) -> CropPlan:
+    """Parse and validate a CropPlan from JSON text or UTF-8 bytes."""
+    try:
+        decoded: object = json.loads(raw_json, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise PlanValidationError(f"Malformed crop plan JSON: {exc}") from exc
+    return plan_from_dict(decoded)
