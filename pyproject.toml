@@ -1,6 +1,6 @@
 [project]
 name = "facescope"
-version = "0.1.0"
+version = "0.2.0"
 description = "Face-aware widescreen video reframing with verified crop-plan replay."
 readme = "README.md"
 license = "MIT"

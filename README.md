@@ -44,8 +44,7 @@ FFmpeg 6.1.1 with `libx264`.
 ```bash
 uv build
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python dist/facescope-0.1.0-py3-none-any.whl
-source .venv/bin/activate
+uv pip install --python .venv/bin/python dist/facescope-0.2.0-py3-none-any.whl
 ```
 
 Already have a wheel or source distribution? Use its path in `uv pip install`
@@ -67,7 +66,7 @@ printf '%s  %s\n' \
 name in an existing writable directory on a filesystem that supports hard links.
 
 ```bash
-facescope clip.mkv wide.mkv --model models/face_detection_yunet_2023mar.onnx
+.venv/bin/facescope clip.mkv wide.mkv --model models/face_detection_yunet_2023mar.onnx
 ```
 
 The CLI produces a verified 16:9 Matroska file without saving a crop plan. It
@@ -94,6 +93,14 @@ By default, the crop is fixed within each detected shot and centered when no
 faces are detected. The Python API can also [save plans and opt into bounded crop
 movement](docs/USAGE.md). Unlike the CLI, Python replay can replace an existing
 destination after successful verification.
+
+Use [`probe_media`](docs/USAGE.md#scan-before-planning) to screen inputs before
+planning. The library exposes [progress and cancellation](docs/USAGE.md#progress-and-cancellation)
+and [shot review and center overrides](docs/USAGE.md#reviewing-a-crop-plan).
+If your application decodes and filters video itself, use the
+[frame-fed crop export](docs/USAGE.md#plan-a-cleaned-clip-for-an-external-renderer)
+to plan on the exact cleaned frames. The external renderer owns output timing,
+muxing, and verification of filtered video.
 
 ## Supported media and limitations
 

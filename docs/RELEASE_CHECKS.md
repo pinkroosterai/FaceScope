@@ -6,7 +6,7 @@ as part of default `pytest`. An omitted or skipped smoke is not a pass.
 
 ## Verified baseline
 
-The first release targets Linux x86-64 on glibc with CPython 3.12, 3.13 or 3.14.
+FaceScope 0.2.0 targets Linux x86-64 on glibc with CPython 3.12, 3.13 or 3.14.
 The checks use FFmpeg and FFprobe 6.1.1 from Ubuntu, including FFV1 decoding and
 encoding and libx264 encoding, and the `sendcmd`, `crop`, `scale`, `setsar` and
 `settb` filters. Other builds and platforms are untested. The runtime dependencies
@@ -122,3 +122,22 @@ Spill/schedule sizes exclude encoded output and represent observed temporary
 storage, not a byte-accurate disk audit. Use local disk with adequate space.
 A short smoke or low-complexity run is not evidence that every three-hour
 input fits in memory. Report budget misses as failures even if replay verifies.
+
+### FaceScope 0.2.0 results
+
+Both synthetic inputs were H.264, 8-bit 4:2:0, SAR 1:1, 24 fps, video only.
+Both used the pinned YuNet weights and `auto` policy on Linux x86-64 with an
+AMD Ryzen 7 8845HS, CPython 3.14.10, and FFmpeg/FFprobe 6.1.1. Times below
+exclude fixture generation; MB is decimal. Component peaks are independent.
+
+| Frames, duration | Workload | Plan / verified replay | Peak tree / worker / combined children / largest child | Detection spill / schedule |
+| --- | --- | --- | --- | --- |
+| 250,000, 2h53m36.7s | 128×128, one shot, no faces | 644.4 s / 123.9 s | 232.23 / 85.76 / 155.76 / 86.12 MB | 1,250,000 B / 0 B |
+| 264,000, 3h03m20s | 224×224, moving pinned portrait alternating with a test pattern, 2,200 shots, 211,200 retained regions | 802.0 s / 86.2 s | 436.31 / 282.27 / 160.67 / 149.19 MB | 38,174,001 B / 52,753 B |
+
+Input SHA-256: `6c75b74e0454497ff5071203bc34724d0064d740969a18bd5baddcf86c2f8f29`
+(250,000) and `cfa07758eae78dfcfdd3ac6fbd09e1078cbdc2177fab9b0072c270e140a1bdb6`
+(264,000). Both passed the memory gate and default replay verification. Neither
+selected moving crops; the second exercised changing crop placement between
+shots. These runs do not establish the same memory use for larger rasters,
+dense multi-face workloads, moving crop plans, or files with copied streams.
