@@ -93,4 +93,5 @@ retention and passes the motion and clipping checks. It does not always move.
 
 See the [Python usage and troubleshooting guide](docs/USAGE.md),
 [developer and release checks](docs/RELEASE_CHECKS.md), and
-[third-party and model notices](LICENSES.md).
+[third-party and model notices](LICENSES.md). FaceScope itself is available under
+[the MIT license](LICENSE).

@@ -3,6 +3,8 @@ name = "facescope"
 version = "0.1.0"
 description = "Face-aware widescreen video reframing with verified crop-plan replay."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "LICENSES.md"]
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "numpy>=2.5.5",
