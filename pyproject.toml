@@ -19,6 +19,7 @@ packages = ["src/facescope"]
 
 [tool.hatch.build.targets.sdist.force-include]
 "docs/RELEASE_CHECKS.md" = "docs/RELEASE_CHECKS.md"
+"docs/USAGE.md" = "docs/USAGE.md"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

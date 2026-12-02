@@ -12,6 +12,14 @@ encoding and libx264 encoding, and the `sendcmd`, `crop`, `scale`, `setsar` and
 `settb` filters. Other builds and platforms are untested. The runtime dependencies
 resolved to NumPy 2.5.5, OpenCV headless 5.1.0.95 and PySceneDetect headless 0.7.3.
 
+## Work on the source checkout
+
+Run `uv sync --locked`, then `uv run ruff check`, `uv run ruff format --check`,
+`uv run pyright`, and `uv run pytest`. The default tests use small fixtures;
+keep long media conversions and real-model checks out of that loop. A change to
+timing, crop geometry, or replay should include an independently observable
+picture or timestamp expectation, not only a saved-plan snapshot.
+
 ## Build and provision
 
 From the source root, run `uv build` and record the paths and hashes of the two
