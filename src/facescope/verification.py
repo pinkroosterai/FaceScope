@@ -6,7 +6,7 @@ import hashlib
 import os
 import shutil
 import tempfile
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from fractions import Fraction
@@ -30,6 +30,7 @@ from facescope.inspection import (
     _run_ffprobe,  # pyright: ignore[reportPrivateUsage]
 )
 from facescope.plan import CropPlan
+from facescope.progress import ExecutionControl, ProgressEvent, ProgressStage
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,14 +54,22 @@ class VerificationReport:
         return all(check.passed for check in self.checks)
 
 
-def _stream_hashes(ffmpeg_bin: str, media_path: Path, stream_indices: Sequence[int]) -> list[str]:
+def _stream_hashes(
+    ffmpeg_bin: str,
+    media_path: Path,
+    stream_indices: Sequence[int],
+    *,
+    check: Callable[[], None] | None,
+) -> list[str]:
     if not stream_indices:
         return []
     cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(media_path)]
     for idx in stream_indices:
         cmd.extend(["-map", f"0:{idx}"])
     cmd.extend(["-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"])
-    proc = run_media(cmd, error=VerificationError, stage="FFmpeg copied stream hashing")
+    proc = run_media(
+        cmd, error=VerificationError, stage="FFmpeg copied stream hashing", check=check
+    )
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", errors="replace").strip()
         raise VerificationError(
@@ -71,7 +80,7 @@ def _stream_hashes(ffmpeg_bin: str, media_path: Path, stream_indices: Sequence[i
 
 
 def _packet_inventory(
-    ffprobe_bin: str, media_path: Path, stream_index: int
+    ffprobe_bin: str, media_path: Path, stream_index: int, *, check: Callable[[], None] | None
 ) -> list[tuple[Fraction | None, str]]:
     data = _run_ffprobe(
         ffprobe_bin,
@@ -83,12 +92,15 @@ def _packet_inventory(
             str(media_path),
         ],
         error=VerificationError,
+        check=check,
     )
     packets = data.get("packets")
     if not isinstance(packets, list):
         return []
     result: list[tuple[Fraction | None, str]] = []
-    for raw_pkt in cast(list[object], packets):
+    for idx, raw_pkt in enumerate(cast(list[object], packets)):
+        if check is not None and idx % 128 == 0:
+            check()
         if not isinstance(raw_pkt, Mapping):
             continue
         pkt = cast(Mapping[str, object], raw_pkt)
@@ -98,7 +110,7 @@ def _packet_inventory(
 
 
 def _attachment_hashes(
-    ffmpeg_bin: str, media_path: Path, attachment_count: int
+    ffmpeg_bin: str, media_path: Path, attachment_count: int, *, check: Callable[[], None] | None
 ) -> list[str] | None:
     if attachment_count == 0:
         return []
@@ -121,6 +133,7 @@ def _attachment_hashes(
                 ],
                 error=VerificationError,
                 stage="FFmpeg attachment extraction",
+                check=check,
             )
             if not target.is_file():
                 return None
@@ -136,6 +149,8 @@ def _decode_gray_frames(
     width: int,
     height: int,
     expected_count: int,
+    *,
+    check: Callable[[], None] | None,
 ) -> Generator[np.ndarray[tuple[int, int], np.dtype[np.uint8]]]:
     frame_bytes = width * height
     cmd = [
@@ -157,7 +172,11 @@ def _decode_gray_frames(
         "-",
     ]
     with media_pipe(
-        cmd, mode="read", error=VerificationError, stage=f"FFmpeg picture check ({media_path})"
+        cmd,
+        mode="read",
+        error=VerificationError,
+        stage=f"FFmpeg picture check ({media_path})",
+        check=check,
     ) as pipe:
         for idx in range(expected_count):
             chunk = pipe.read(frame_bytes)
@@ -230,8 +249,10 @@ def verify_rendered_output(
     output_path: str | os.PathLike[str],
     *,
     luma_tolerance: float = 4.0,
+    control: ExecutionControl | None = None,
 ) -> VerificationReport:
     """Independently verify geometry, timing, streams, color, chapters, and picture markers."""
+    check = None if control is None or control.cancel is None else control.check
     ffprobe_bin = shutil.which("ffprobe")
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffprobe_bin is None or ffmpeg_bin is None:
@@ -245,6 +266,7 @@ def verify_rendered_output(
         ffprobe_bin,
         ["-show_format", "-show_streams", "-show_chapters", str(out)],
         error=VerificationError,
+        check=check,
     )
     fmt_obj = info.get("format")
     if not isinstance(fmt_obj, Mapping):
@@ -329,11 +351,14 @@ def verify_rendered_output(
         ffprobe_bin,
         ["-select_streams", str(out_video_index), "-show_entries", "frame=pts_time", str(out)],
         error=VerificationError,
+        check=check,
     )
     raw_frames = frame_data.get("frames")
     out_pts: list[Fraction] = []
     if isinstance(raw_frames, list):
-        for raw_f in cast(list[object], raw_frames):
+        for idx, raw_f in enumerate(cast(list[object], raw_frames)):
+            if check is not None and idx % 128 == 0:
+                check()
             if isinstance(raw_f, Mapping):
                 pts = _parse_optional_time(cast(Mapping[str, object], raw_f).get("pts_time"))
                 if pts is not None:
@@ -357,9 +382,11 @@ def verify_rendered_output(
         if pos != video_pos and s.codec_type != "attachment"
     ]
     if other_pairs:
-        src_hashes = _stream_hashes(ffmpeg_bin, inspected.path, [idx for _, idx in other_pairs])
+        src_hashes = _stream_hashes(
+            ffmpeg_bin, inspected.path, [idx for _, idx in other_pairs], check=check
+        )
         out_hashes = _stream_hashes(
-            ffmpeg_bin, out, [out_streams[pos].stream_index for pos, _ in other_pairs]
+            ffmpeg_bin, out, [out_streams[pos].stream_index for pos, _ in other_pairs], check=check
         )
         hash_ok = (
             len(src_hashes) == len(out_hashes) == len(other_pairs) and src_hashes == out_hashes
@@ -373,8 +400,10 @@ def verify_rendered_output(
         )
         pkt_bad: list[int] = []
         for pos, src_idx in other_pairs:
-            src_pkts = _packet_inventory(ffprobe_bin, inspected.path, src_idx)
-            out_pkts = _packet_inventory(ffprobe_bin, out, out_streams[pos].stream_index)
+            src_pkts = _packet_inventory(ffprobe_bin, inspected.path, src_idx, check=check)
+            out_pkts = _packet_inventory(
+                ffprobe_bin, out, out_streams[pos].stream_index, check=check
+            )
             if len(src_pkts) != len(out_pkts) or any(
                 a[1] != b[1] or a[0] is None or b[0] is None or abs(a[0] - b[0]) > tolerance
                 for a, b in zip(src_pkts, out_pkts, strict=True)
@@ -394,8 +423,8 @@ def verify_rendered_output(
     src_att_count = sum(1 for s in inspected.streams if s.codec_type == "attachment")
     out_att_count = sum(1 for s in out_streams if s.codec_type == "attachment")
     if src_att_count or out_att_count:
-        src_att = _attachment_hashes(ffmpeg_bin, inspected.path, src_att_count)
-        out_att = _attachment_hashes(ffmpeg_bin, out, out_att_count)
+        src_att = _attachment_hashes(ffmpeg_bin, inspected.path, src_att_count, check=check)
+        out_att = _attachment_hashes(ffmpeg_bin, out, out_att_count, check=check)
         att_ok = (
             src_att_count == out_att_count
             and src_att is not None
@@ -423,6 +452,7 @@ def verify_rendered_output(
             inspected.source_geometry.stored_width,
             inspected.source_geometry.stored_height,
             inspected.source_geometry.frame_count,
+            check=check,
         )
         out_frames = _decode_gray_frames(
             ffmpeg_bin,
@@ -431,6 +461,7 @@ def verify_rendered_output(
             plan.target.output_width,
             plan.target.output_height,
             inspected.source_geometry.frame_count,
+            check=check,
         )
         worst_err = 0.0
         worst_frame = -1
@@ -450,6 +481,8 @@ def verify_rendered_output(
                 if err > worst_err:
                     worst_err = err
                     worst_frame = idx
+                if control is not None:
+                    control.report(ProgressEvent(ProgressStage.VERIFYING, idx + 1, len(out_pts)))
         checks.append(
             VerificationCheck(
                 name="picture_markers",

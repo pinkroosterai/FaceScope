@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from math import ceil, floor
@@ -494,10 +494,13 @@ def plan_static_shots(
     shot_ranges: Sequence[tuple[int, int]],
     observations: Sequence[FaceObservation],
     weights: ImportanceWeights | None = None,
+    check: Callable[[], None] | None = None,
 ) -> CropPlan:
     """Build and validate a complete CropPlan from shot ranges and shot-local observations."""
     target = select_output_raster(source_geometry, target_dar, output_grid)
     for i, observation in enumerate(observations):
+        if check is not None and i % 128 == 0:
+            check()
         frame = require_non_negative_int(
             observation.frame_index, field=f"observations[{i}].frame_index"
         )
@@ -505,6 +508,8 @@ def plan_static_shots(
             raise PlanValidationError(f"Observation frame {frame} is outside source")
     shots: list[ShotPlan] = []
     for start_frame, end_frame_exclusive in shot_ranges:
+        if check is not None:
+            check()
         shot_obs = [
             obs for obs in observations if start_frame <= obs.frame_index < end_frame_exclusive
         ]

@@ -13,8 +13,11 @@ import pytest
 from facescope import (
     GridSpec,
     InspectionError,
+    PillarboxCrop,
+    ProbeStatus,
     inspect_mkv_source,
     preflight_inspection_capabilities,
+    probe_media,
 )
 
 
@@ -27,6 +30,103 @@ def _run_ffmpeg(*args: str) -> None:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed: {proc.stderr}")
+
+
+@pytest.mark.parametrize("pattern", ["pillarbox", "black", "wide"])
+def test_probe_sampled_pillarbox_consensus(tmp_path: Path, pattern: str) -> None:
+    source = tmp_path / "sample.mkv"
+    filters = {
+        "pillarbox": "drawbox=x=40:y=0:w=240:h=180:color=white:t=fill",
+        "black": "null",
+        "wide": "drawbox=x=0:y=0:w=320:h=180:color=white:t=fill",
+    }
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=320x180:r=30:d=3",
+        "-vf",
+        filters[pattern],
+        "-c:v",
+        "ffv1",
+        str(source),
+    )
+    result = probe_media(source)
+    expected = (
+        ProbeStatus.ELIGIBLE_PILLARBOXED if pattern == "pillarbox" else ProbeStatus.UNSUPPORTED_WIDE
+    )
+    assert result.status == expected
+    assert result.pillarbox == (PillarboxCrop(40, 0, 240, 180) if pattern == "pillarbox" else None)
+    assert result.sar == 1 and result.dar == Fraction(16, 9)
+    assert result.duration == 3 and result.frame_count is None and result.vfr_hint is None
+    assert result.fingerprint is not None and result.fingerprint.startswith("sample-sha256:")
+
+
+def test_probe_remux_tag_and_cfr_uncertainty(tmp_path: Path) -> None:
+    source = tmp_path / "tagged.mp4"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=160x120:d=0.25",
+        "-c:v",
+        "libx264",
+        "-movflags",
+        "use_metadata_tags",
+        "-metadata",
+        "remasterarr_processed=1",
+        str(source),
+    )
+    scanned = probe_media(source, sample_pillarbox=False)
+    assert scanned.status == ProbeStatus.REMUX_NEEDED
+    assert scanned.interlaced is False and scanned.vfr_hint is None
+    assert scanned.frame_count is not None
+    assert not scanned.processed
+    tagged = probe_media(source, processed_tag="REMASTERARR_PROCESSED", sample_pillarbox=False)
+    assert tagged.status == ProbeStatus.ALREADY_PROCESSED
+    assert tagged.fingerprint == scanned.fingerprint
+    with pytest.raises(InspectionError, match="expected Matroska"):
+        inspect_mkv_source(source)
+    assert probe_media(tmp_path / "missing.mkv").status == ProbeStatus.INVALID
+
+
+@pytest.mark.parametrize(
+    ("filters", "extra", "status", "hint"),
+    [
+        (
+            "setpts=PTS+floor(N/2)",
+            ("-fps_mode", "passthrough"),
+            ProbeStatus.UNSUPPORTED_VFR,
+            "vfr_hint",
+        ),
+        ("tinterlace=interleave_top", (), ProbeStatus.UNSUPPORTED_INTERLACE, "interlaced"),
+        ("null", ("-color_trc", "smpte2084"), ProbeStatus.UNSUPPORTED_HDR, "hdr_hint"),
+        ("scale=1922:120", (), ProbeStatus.UNSUPPORTED_RESOLUTION, None),
+    ],
+)
+def test_probe_positive_exclusions(
+    tmp_path: Path, filters: str, extra: tuple[str, ...], status: ProbeStatus, hint: str | None
+) -> None:
+    source = tmp_path / "sample.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=160x120:d=0.6",
+        "-vf",
+        filters,
+        "-c:v",
+        "ffv1",
+        *extra,
+        str(source),
+    )
+    result = probe_media(source, sample_pillarbox=False)
+    assert result.status == status
+    assert result.moving_stream_count == 1
+    if hint is not None:
+        assert getattr(result, hint) is True
+    with pytest.raises(InspectionError):
+        inspect_mkv_source(source)
 
 
 def test_preflight_inspection_succeeds() -> None:

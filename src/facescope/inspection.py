@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
 from typing import cast
 
-from facescope._limits import MAX_PROBE_BYTES, check_frame_count, check_media_raster
-from facescope._media import media_pipe
+from facescope._limits import (
+    MAX_MEDIA_PIXELS,
+    MAX_MEDIA_SIDE,
+    MAX_PROBE_BYTES,
+    check_frame_count,
+    check_media_raster,
+)
+from facescope._media import media_pipe, run_media
 from facescope.errors import FaceScopeError, InspectionError, PlanValidationError
 from facescope.plan import (
     GridSpec,
@@ -21,6 +31,7 @@ from facescope.plan import (
     StreamIdentity,
     compute_source_identity,
 )
+from facescope.progress import ExecutionControl, ProgressEvent, ProgressStage
 
 _HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67", "smpte428"})
 _HDR_PRIMARIES = frozenset({"bt2020"})
@@ -100,15 +111,22 @@ def preflight_inspection_capabilities() -> str:
 
 
 def _run_ffprobe(
-    ffprobe_bin: str, args: list[str], *, error: type[FaceScopeError] = InspectionError
+    ffprobe_bin: str,
+    args: list[str],
+    *,
+    error: type[FaceScopeError] = InspectionError,
+    check: Callable[[], None] | None = None,
+    max_bytes: int | None = None,
 ) -> dict[str, object]:
+    if max_bytes is None:
+        max_bytes = MAX_PROBE_BYTES
     cmd = [ffprobe_bin, "-v", "error", *args, "-of", "json=compact=1"]
     payload = bytearray()
-    with media_pipe(cmd, mode="read", error=error, stage="ffprobe") as pipe:
-        while chunk := pipe.read(min(65536, MAX_PROBE_BYTES + 1 - len(payload))):
+    with media_pipe(cmd, mode="read", error=error, stage="ffprobe", check=check) as pipe:
+        while chunk := pipe.read(min(65536, max_bytes + 1 - len(payload))):
             payload.extend(chunk)
-            if len(payload) > MAX_PROBE_BYTES:
-                raise error(f"ffprobe inventory exceeds {MAX_PROBE_BYTES} bytes")
+            if len(payload) > max_bytes:
+                raise error(f"ffprobe inventory exceeds {max_bytes} bytes")
     try:
         parsed: object = json.loads(payload)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -217,8 +235,10 @@ def _check_sdr(obj: Mapping[str, object], *, context: str) -> None:
                 raise InspectionError(f"HDR side data '{sd_type}' in {context} is unsupported")
 
 
-def _lookup_pixel_format_grid(ffprobe_bin: str, pix_fmt: str) -> tuple[GridSpec, int]:
-    info = _run_ffprobe(ffprobe_bin, ["-show_pixel_formats"])
+def _lookup_pixel_format_grid(
+    ffprobe_bin: str, pix_fmt: str, *, check: Callable[[], None] | None = None
+) -> tuple[GridSpec, int]:
+    info = _run_ffprobe(ffprobe_bin, ["-show_pixel_formats"], check=check)
     formats = info.get("pixel_formats")
     if not isinstance(formats, list):
         raise InspectionError("ffprobe did not return pixel_formats table")
@@ -334,7 +354,9 @@ def _parse_chapters(raw_chapters: object) -> tuple[ChapterInfo, ...]:
     return tuple(chapters)
 
 
-def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
+def inspect_mkv_source(
+    source_path: str | os.PathLike[str], *, check: Callable[[], None] | None = None
+) -> InspectedSource:
     """Inspect and validate a progressive CFR SDR MKV file against the D9 profile."""
     ffprobe_bin = preflight_inspection_capabilities()
     path = Path(source_path)
@@ -344,6 +366,7 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
     container_info = _run_ffprobe(
         ffprobe_bin,
         ["-show_format", "-show_streams", "-show_chapters", str(path)],
+        check=check,
     )
     fmt_obj = container_info.get("format")
     if not isinstance(fmt_obj, Mapping):
@@ -419,7 +442,7 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
     if not isinstance(pix_fmt_obj, str) or not pix_fmt_obj.strip():
         raise InspectionError("Missing video stream pix_fmt")
     pix_fmt = pix_fmt_obj.strip()
-    grid, pix_bit_depth = _lookup_pixel_format_grid(ffprobe_bin, pix_fmt)
+    grid, pix_bit_depth = _lookup_pixel_format_grid(ffprobe_bin, pix_fmt, check=check)
     if pix_bit_depth > 8:
         raise InspectionError(
             f"Pixel format {pix_fmt!r} bit depth {pix_bit_depth} exceeds 8-bit SDR envelope"
@@ -480,6 +503,7 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
             "color_primaries,chroma_location:frame_tags=rotate:frame_side_data=side_data_type,rotation",
             str(path),
         ],
+        check=check,
     )
     raw_frames = frame_info.get("frames")
     if not isinstance(raw_frames, list) or not raw_frames:
@@ -489,6 +513,8 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
     pts_times: list[Fraction] = []
     frame_color_baseline: ColorInterpretation | None = None
     for idx, raw_frame in enumerate(cast(list[object], raw_frames)):
+        if check is not None and idx % 128 == 0:
+            check()
         if not isinstance(raw_frame, Mapping):
             raise InspectionError(f"Malformed decoded frame entry at index {idx}")
         frame = cast(Mapping[str, object], raw_frame)
@@ -545,6 +571,8 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
     tolerance = 2 * max(time_base, Fraction(1, 1000))
     t0 = pts_times[0]
     for idx, t_k in enumerate(pts_times):
+        if check is not None and idx % 128 == 0:
+            check()
         expected = t0 + Fraction(idx, 1) / frame_rate
         if abs(t_k - expected) > tolerance:
             raise InspectionError(
@@ -580,7 +608,7 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
     )
 
     try:
-        source_id = compute_source_identity(path)
+        source_id = compute_source_identity(path, check=check)
     except PlanValidationError as exc:
         raise InspectionError(str(exc)) from exc
 
@@ -604,4 +632,402 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
         color=merged_color,
         streams=inventory,
         chapters=_parse_chapters(container_info.get("chapters")),
+    )
+
+
+class ProbeStatus(StrEnum):
+    """Provisional standalone verdict; separate from observed media facts."""
+
+    ELIGIBLE = "eligible"
+    ELIGIBLE_PILLARBOXED = "eligible_pillarboxed"
+    REMUX_NEEDED = "remux_needed"
+    ALREADY_PROCESSED = "already_processed"
+    UNSUPPORTED_WIDE = "unsupported_wide"
+    UNSUPPORTED_INTERLACE = "unsupported_interlace"
+    UNSUPPORTED_HDR = "unsupported_hdr"
+    UNSUPPORTED_VFR = "unsupported_vfr"
+    UNSUPPORTED_RESOLUTION = "unsupported_resolution"
+    UNSUPPORTED_CONTAINER = "unsupported_container"
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True, slots=True)
+class PillarboxCrop:
+    """Candidate stored-pixel rectangle, relative to the original raster."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True, slots=True)
+class MediaProbeResult:
+    """Batch scan observations. Missing facts and unproven timing are not guarantees."""
+
+    status: ProbeStatus
+    path: Path
+    formats: tuple[str, ...] = ()
+    streams: tuple[ContainerStreamInfo, ...] = ()
+    moving_stream_count: int | None = None
+    stream_index: int | None = None
+    width: int | None = None
+    height: int | None = None
+    sar: Fraction | None = None
+    dar: Fraction | None = None
+    frame_rate: Fraction | None = None
+    frame_count: int | None = None
+    duration: Fraction | None = None
+    field_order: str | None = None
+    interlaced: bool | None = None
+    telecine_hint: bool | None = None
+    vfr_hint: bool | None = None
+    hdr_hint: bool | None = None
+    bitmap_subtitle_codecs: tuple[str, ...] = ()
+    processed: bool = False
+    fingerprint: str | None = None
+    pillarbox: PillarboxCrop | None = None
+    detail: str | None = None
+
+
+def _mapping(raw: object) -> Mapping[str, object]:
+    return cast(Mapping[str, object], raw) if isinstance(raw, Mapping) else {}
+
+
+def _entries(raw: object) -> tuple[Mapping[str, object], ...]:
+    return (
+        tuple(_mapping(item) for item in cast(list[object], raw)) if isinstance(raw, list) else ()
+    )
+
+
+def _positive_int(raw: object) -> int | None:
+    try:
+        value = int(str(raw))
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+def _scan_fingerprint(path: Path, check: Callable[[], None] | None) -> str:
+    window = 64 * 1024
+    with path.open("rb") as handle:
+        length = os.fstat(handle.fileno()).st_size
+        if check is not None:
+            check()
+        digest = hashlib.sha256(f"{length}:".encode())
+        digest.update(handle.read(window))
+        handle.seek(max(0, length - window))
+        digest.update(handle.read(window))
+    return f"sample-sha256:{digest.hexdigest()}"
+
+
+def _scan_timing(
+    ffprobe: str,
+    path: Path,
+    index: int,
+    rate: Fraction | None,
+    tb: Fraction | None,
+    check: Callable[[], None] | None,
+) -> tuple[bool | None, bool | None, bool | None]:
+    try:
+        info = _run_ffprobe(
+            ffprobe,
+            [
+                "-select_streams",
+                str(index),
+                "-read_intervals",
+                "%+#120",
+                "-show_entries",
+                "frame=best_effort_timestamp_time,interlaced_frame,repeat_pict",
+                str(path),
+            ],
+            check=check,
+            max_bytes=1024 * 1024,
+        )
+    except InspectionError:
+        return None, None, None
+    frames = _entries(info.get("frames"))
+    interlaced = any(f.get("interlaced_frame") == 1 for f in frames)
+    telecine = any(_positive_int(f.get("repeat_pict")) for f in frames)
+    times = [_parse_optional_time(f.get("best_effort_timestamp_time")) for f in frames]
+    pts = [t for t in times if t is not None]
+    variable = False
+    if len(pts) >= 4 and len(pts) == len(times) and rate is not None and tb is not None:
+        # Equal CFR steps may quantize to adjacent representable timestamps (e.g. MKV).
+        steps = [b - a for a, b in pairwise(pts)]
+        tolerance = max(2 * tb, Fraction(2, 1000))
+        variable = max(steps) - min(steps) > tolerance
+    # A finite clean sample does not establish that the full clip is clean.
+    return True if interlaced else None, True if telecine else None, True if variable else None
+
+
+_CROP_LINE = re.compile(rb"lavfi\.cropdetect\.(w|h|x|y)=(-?\d+)")
+
+
+def _sample_crop(
+    ffmpeg: str,
+    path: Path,
+    index: int,
+    start: Fraction,
+    length: Fraction,
+    check: Callable[[], None] | None,
+) -> PillarboxCrop | None:
+    try:
+        proc = run_media(
+            [
+                ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-ss",
+                f"{float(start):.6f}",
+                "-i",
+                str(path),
+                "-map",
+                f"0:{index}",
+                "-t",
+                f"{float(length):.6f}",
+                "-frames:v",
+                "240",
+                "-vf",
+                "blackframe=amount=98:threshold=24,cropdetect=limit=24:round=2:reset=0,"
+                "metadata=mode=print:file=-",
+                "-f",
+                "null",
+                os.devnull,
+            ],
+            error=InspectionError,
+            stage="pillarbox sample",
+            timeout=20,
+            check=check,
+        )
+    except InspectionError:
+        return None
+    if proc.returncode:
+        return None
+    for frame in reversed(proc.stdout.split(b"frame:")):
+        if b"lavfi.blackframe.pblack=" in frame:
+            continue
+        values = {key: int(value) for key, value in _CROP_LINE.findall(frame)}
+        if len(values) == 4:
+            return PillarboxCrop(values[b"x"], values[b"y"], values[b"w"], values[b"h"])
+    return None
+
+
+def _pillarbox_hint(
+    ffmpeg: str,
+    path: Path,
+    index: int,
+    duration: Fraction,
+    width: int,
+    height: int,
+    sar: Fraction,
+    grid: GridSpec,
+    check: Callable[[], None] | None,
+) -> PillarboxCrop | None:
+    length = min(Fraction(2), duration / 10)
+    crops: list[PillarboxCrop] = []
+    for percent in (15, 30, 50, 70, 85):
+        crop = _sample_crop(
+            ffmpeg, path, index, duration * percent / 100 - length / 2, length, check
+        )
+        if crop is None:
+            continue
+        x, y, w, h = crop.x, crop.y, crop.width, crop.height
+        right = width - x - w
+        if (
+            y == 0
+            and h == height
+            and w > 0
+            and min(x, right) > 4
+            and abs(x - right) <= 4
+            and x % grid.x_step == w % grid.x_step == 0
+            and height % grid.y_step == 0
+            and Fraction(w, h) * sar < Fraction(31, 20)
+        ):
+            crops.append(crop)
+    # Four of all five windows are required, not four of only the usable windows.
+    candidates = sorted(crops, key=lambda crop: crop.x)
+    for crop in candidates:
+        if (
+            sum(
+                abs(crop.x - other.x) <= 4 and abs(crop.width - other.width) <= 4
+                for other in candidates
+            )
+            >= 4
+        ):
+            return crop
+    return None
+
+
+def probe_media(
+    source_path: str | os.PathLike[str],
+    *,
+    processed_tag: str = "WIDESCREENARR_PROCESSED",
+    sample_pillarbox: bool = True,
+    progress: Callable[[ProgressEvent], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> MediaProbeResult:
+    """Scan local media without certifying standalone eligibility, remux, or plan identity.
+
+    The processed marker is a format tag: case-insensitive key, exact value 1 (trimmed).
+    The fingerprint covers size and the first and last 64 KiB, not the entire source.
+    """
+    control = ExecutionControl(progress, cancel)
+    control.report(ProgressEvent(ProgressStage.PROBING))
+    check = None if cancel is None else control.check
+    ffprobe = preflight_inspection_capabilities()
+    path = Path(source_path).absolute()
+    try:
+        if not path.is_file():
+            raise InspectionError("Source is not a regular file")
+        fingerprint = _scan_fingerprint(path, check)
+        data = _run_ffprobe(
+            ffprobe,
+            ["-show_format", "-show_streams", str(path)],
+            check=check,
+            max_bytes=4 * 1024 * 1024,
+        )
+        fmt = _mapping(data.get("format"))
+        formats = tuple(str(fmt.get("format_name", "")).split(",")) if fmt else ()
+        if not formats:
+            raise InspectionError("No format detected")
+        streams = _entries(data.get("streams"))
+        inventory = tuple(_parse_stream_inventory(s) for s in streams)
+        duration = _parse_optional_time(fmt.get("duration"))
+        processed = any(
+            key.casefold() == processed_tag.casefold() and str(value).strip() == "1"
+            for key, value in _mapping(fmt.get("tags")).items()
+        )
+        bitmap = tuple(
+            sorted(
+                {
+                    s.codec_name
+                    for s in inventory
+                    if s.codec_type == "subtitle"
+                    and s.codec_name in {"hdmv_pgs_subtitle", "dvd_subtitle"}
+                }
+            )
+        )
+    except (InspectionError, OSError) as exc:
+        return MediaProbeResult(ProbeStatus.INVALID, path, detail=str(exc))
+
+    pictures = [s for s in streams if _is_picture_stream(s)]
+    if len(pictures) != 1:
+        return MediaProbeResult(
+            ProbeStatus.INVALID,
+            path,
+            formats,
+            inventory,
+            len(pictures),
+            duration=duration,
+            bitmap_subtitle_codecs=bitmap,
+            processed=processed,
+            fingerprint=fingerprint,
+            detail="Expected exactly one moving video stream",
+        )
+    video = pictures[0]
+    index = cast(int, video["index"])  # Already validated with the inventory.
+    width, height = _positive_int(video.get("width")), _positive_int(video.get("height"))
+    sar = _parse_ratio(video.get("sample_aspect_ratio"), separator=":")
+    dar = (
+        Fraction(width, height) * sar
+        if width and height and sar
+        else _parse_ratio(video.get("display_aspect_ratio"), separator=":")
+    )
+    rate = _parse_ratio(video.get("r_frame_rate"))
+    field = _normalize_tag(video.get("field_order"))
+    rs_ok = (
+        width is not None
+        and height is not None
+        and (max(width, height) <= MAX_MEDIA_SIDE and width * height <= MAX_MEDIA_PIXELS)
+    )
+    sampled_interlace: bool | None = None
+    telecine: bool | None = None
+    vfr: bool | None = None
+    if rs_ok and not processed:
+        sampled_interlace, telecine, vfr = _scan_timing(
+            ffprobe, path, index, rate, _parse_ratio(video.get("time_base")), check
+        )
+    interlaced = (
+        True
+        if sampled_interlace or field in {"tt", "bb", "tb", "bt"}
+        else (False if field == "progressive" else None)
+    )
+    try:
+        _check_sdr(video, context="video stream")
+        hdr = None
+    except InspectionError:
+        hdr = True
+    ffmpeg = shutil.which("ffmpeg") if sample_pillarbox else None
+    crop = None
+    if (
+        ffmpeg
+        and not processed
+        and rs_ok
+        and width
+        and height
+        and sar
+        and duration
+        and duration > 0
+    ):
+        pix_fmt = _normalize_tag(video.get("pix_fmt"))
+        if pix_fmt is not None:
+            try:
+                grid, _ = _lookup_pixel_format_grid(ffprobe, pix_fmt, check=check)
+            except InspectionError:
+                pass
+            else:
+                crop = _pillarbox_hint(
+                    ffmpeg, path, index, duration, width, height, sar, grid, check
+                )
+    suffix = path.suffix.casefold()
+    native_container = suffix == ".mkv" and "matroska" in formats
+    remux_candidate = (suffix == ".avi" and "avi" in formats) or (
+        suffix == ".mp4" and "mp4" in formats
+    )
+    status = ProbeStatus.ELIGIBLE_PILLARBOXED if crop else ProbeStatus.ELIGIBLE
+    if not width or not height:
+        status = ProbeStatus.INVALID
+    elif processed:
+        status = ProbeStatus.ALREADY_PROCESSED
+    elif not native_container and not remux_candidate:
+        status = ProbeStatus.UNSUPPORTED_CONTAINER
+    elif not rs_ok:
+        status = ProbeStatus.UNSUPPORTED_RESOLUTION
+    elif interlaced or telecine:
+        status = ProbeStatus.UNSUPPORTED_INTERLACE
+    elif hdr:
+        status = ProbeStatus.UNSUPPORTED_HDR
+    elif vfr:
+        status = ProbeStatus.UNSUPPORTED_VFR
+    elif dar is not None and dar >= Fraction(16, 9) and crop is None:
+        status = ProbeStatus.UNSUPPORTED_WIDE
+    elif remux_candidate:
+        status = ProbeStatus.REMUX_NEEDED
+    control.check()
+    return MediaProbeResult(
+        status=status,
+        path=path,
+        formats=formats,
+        streams=inventory,
+        moving_stream_count=1,
+        stream_index=index,
+        width=width,
+        height=height,
+        sar=sar,
+        dar=dar,
+        frame_rate=rate,
+        frame_count=_positive_int(video.get("nb_frames")),
+        duration=duration,
+        field_order=field,
+        interlaced=interlaced,
+        telecine_hint=telecine,
+        vfr_hint=vfr,
+        hdr_hint=hdr,
+        bitmap_subtitle_codecs=bitmap,
+        processed=processed,
+        fingerprint=fingerprint,
+        pillarbox=crop,
     )

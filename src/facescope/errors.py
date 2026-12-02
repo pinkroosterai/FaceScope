@@ -5,6 +5,10 @@ class FaceScopeError(Exception):
     """Base error raised for all FaceScope library failures."""
 
 
+class CancelledError(FaceScopeError):
+    """Raised when a caller requests cooperative cancellation."""
+
+
 class PlanValidationError(FaceScopeError):
     """Raised when a crop plan fails structural, rational, or geometric validation."""
 

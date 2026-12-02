@@ -29,6 +29,7 @@ from facescope.diagnostics import (
 )
 from facescope.errors import (
     AnalysisError,
+    CancelledError,
     FaceScopeError,
     InspectionError,
     InvalidCandidateError,
@@ -66,8 +67,12 @@ from facescope.inspection import (
     ColorInterpretation,
     ContainerStreamInfo,
     InspectedSource,
+    MediaProbeResult,
+    PillarboxCrop,
+    ProbeStatus,
     inspect_mkv_source,
     preflight_inspection_capabilities,
+    probe_media,
 )
 from facescope.motion import DEFAULT_MOTION_PROFILE, MotionProfile
 from facescope.pipeline import PlanningResult, plan_video
@@ -104,6 +109,7 @@ from facescope.planner import (
     retained_vertical_fraction,
     score_shot_observations,
 )
+from facescope.progress import ProgressEvent, ProgressStage
 from facescope.renderer import (
     EncodingConfig,
     ReplayResult,
@@ -126,6 +132,7 @@ __all__ = [
     "AnalysisError",
     "AnalysisTransform",
     "AppliedRect",
+    "CancelledError",
     "ChapterInfo",
     "ClippedObservation",
     "ColorInterpretation",
@@ -146,14 +153,19 @@ __all__ = [
     "InspectedSource",
     "InspectionError",
     "InvalidCandidateError",
+    "MediaProbeResult",
     "MotionProfile",
     "MotionRefinementComparison",
     "PathComparison",
+    "PillarboxCrop",
     "PlanEvaluationReport",
     "PlanValidationError",
     "PlanVersionError",
     "PlanningPolicy",
     "PlanningResult",
+    "ProbeStatus",
+    "ProgressEvent",
+    "ProgressStage",
     "ProtectedRegionEvidence",
     "RawDetection",
     "RefinementReason",
@@ -199,6 +211,7 @@ __all__ = [
     "preflight_inspection_capabilities",
     "preflight_replay_capabilities",
     "prepare_canvas",
+    "probe_media",
     "render_comparison_frame",
     "render_comparison_video",
     "render_composition_frame",

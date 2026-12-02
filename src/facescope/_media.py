@@ -6,14 +6,46 @@ import os
 import selectors
 import subprocess
 import tempfile
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
+from time import monotonic
 from typing import IO, Literal
 
 from facescope.errors import FaceScopeError
 
 _CAPTURE_TIMEOUT = 24 * 60 * 60
 _PIPE_TIMEOUT = 60.0
+_POLL_INTERVAL = 0.1
+
+
+def _wait_cooperatively[T](
+    wait: Callable[[float], T], timeout: float, check: Callable[[], None] | None
+) -> T:
+    if check is None:
+        return wait(timeout)
+    deadline = monotonic() + timeout
+    while True:
+        check()
+        remaining = max(0.0, deadline - monotonic())
+        try:
+            return wait(min(remaining, _POLL_INTERVAL))
+        except subprocess.TimeoutExpired:
+            if remaining <= _POLL_INTERVAL:
+                raise
+
+
+def _reap(proc: subprocess.Popen[bytes], *, graceful: bool) -> None:
+    if proc.poll() is not None:
+        return
+    if graceful:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    proc.kill()
+    proc.wait()
 
 
 def run_media(
@@ -23,6 +55,7 @@ def run_media(
     stage: str,
     cwd: str | None = None,
     timeout: float = _CAPTURE_TIMEOUT,
+    check: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Drain both capture pipes and identify launch errors and overdue commands."""
     try:
@@ -34,13 +67,12 @@ def run_media(
             cwd=cwd,
         ) as proc:
             try:
-                stdout, stderr = proc.communicate(timeout=timeout)
+                stdout, stderr = _wait_cooperatively(
+                    lambda interval: proc.communicate(timeout=interval), timeout, check
+                )
                 return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
             finally:
-                # On Ctrl-C, explicitly reap the child before unwinding caller cleanup.
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
+                _reap(proc, graceful=check is not None)
     except subprocess.TimeoutExpired as exc:
         raise error(f"{stage} timed out after {timeout:g}s") from exc
     except OSError as exc:
@@ -51,15 +83,29 @@ class MediaPipe:
     """One raw stream, with a deadline on waiting for the child to make progress."""
 
     def __init__(
-        self, pipe: IO[bytes], selector: selectors.BaseSelector, *, timeout: float
+        self,
+        pipe: IO[bytes],
+        selector: selectors.BaseSelector,
+        *,
+        timeout: float,
+        check: Callable[[], None] | None = None,
     ) -> None:
         self._fd = pipe.fileno()
         self._selector = selector
         self._timeout = timeout
+        self._check = check
 
     def _ready(self) -> None:
-        if not self._selector.select(self._timeout):
-            raise TimeoutError(f"no pipe progress for {self._timeout:g}s")
+        deadline = monotonic() + self._timeout
+        while True:
+            delay = self._timeout
+            if self._check is not None:
+                self._check()
+                delay = min(_POLL_INTERVAL, max(0.0, deadline - monotonic()))
+            if self._selector.select(delay):
+                return
+            if self._check is None or monotonic() >= deadline:
+                raise TimeoutError(f"no pipe progress for {self._timeout:g}s")
 
     def read(self, size: int) -> bytes:
         """Read exactly size bytes unless the child reaches EOF first."""
@@ -100,6 +146,7 @@ def media_pipe(
     error: type[FaceScopeError],
     stage: str,
     timeout: float = _PIPE_TIMEOUT,
+    check: Callable[[], None] | None = None,
 ) -> Generator[MediaPipe]:
     """Drain stderr independently of raw I/O and always close and reap the child."""
     reading = mode == "read"
@@ -119,17 +166,13 @@ def media_pipe(
             with pipe, selectors.DefaultSelector() as selector:
                 os.set_blocking(pipe.fileno(), False)
                 selector.register(pipe, selectors.EVENT_READ if reading else selectors.EVENT_WRITE)
-                yield MediaPipe(pipe, selector, timeout=timeout)
-            returncode = proc.wait(timeout=timeout)
+                yield MediaPipe(pipe, selector, timeout=timeout, check=check)
+            returncode = _wait_cooperatively(lambda interval: proc.wait(interval), timeout, check)
             if returncode != 0:
                 raise error(f"{stage} failed ({returncode}): {_diagnostics(log)}")
         except (OSError, subprocess.TimeoutExpired) as exc:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
+            _reap(proc, graceful=False)
             detail = _diagnostics(log)
             raise error(f"{stage}: {exc}" + (f"; {detail}" if detail else "")) from exc
         finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
+            _reap(proc, graceful=check is not None)

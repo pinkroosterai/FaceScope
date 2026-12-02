@@ -7,7 +7,7 @@ import json
 import os
 import re
 from bisect import bisect_right
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from fractions import Fraction
@@ -240,15 +240,23 @@ class CropPlan:
         return self.shot_at_frame(frame_index).crop_at_frame(frame_index)
 
 
-def compute_source_identity(source_path: str | os.PathLike[str]) -> SourceIdentity:
+def compute_source_identity(
+    source_path: str | os.PathLike[str], *, check: Callable[[], None] | None = None
+) -> SourceIdentity:
     """Compute a content-addressed SourceIdentity for an existing non-empty file."""
     path = Path(source_path)
     with path.open("rb") as handle:
         byte_size = os.fstat(handle.fileno()).st_size
         if byte_size <= 0:
             raise PlanValidationError(f"Source file is empty: {path}")
-        digest = hashlib.file_digest(handle, "sha256").hexdigest()
-    return SourceIdentity(content_sha256=f"sha256:{digest}", byte_size=byte_size)
+        digest = hashlib.sha256()
+        if check is not None:
+            check()
+        while chunk := handle.read(1024 * 1024):
+            if check is not None:
+                check()
+            digest.update(chunk)
+    return SourceIdentity(content_sha256=f"sha256:{digest.hexdigest()}", byte_size=byte_size)
 
 
 def _validate_grid(grid: GridSpec, *, prefix: str) -> None:
@@ -612,11 +620,12 @@ def validate_plan_for_source(
     source_path: str | os.PathLike[str],
     *,
     stream: StreamIdentity | None = None,
+    check: Callable[[], None] | None = None,
 ) -> None:
     """Validate a crop plan and confirm it matches the source file bytes and optional stream."""
     validate_crop_plan(plan)
     try:
-        actual_source = compute_source_identity(source_path)
+        actual_source = compute_source_identity(source_path, check=check)
     except OSError as exc:
         raise SourceMismatchError(f"Unable to read source file {source_path!s}: {exc}") from exc
     if actual_source != plan.source:

@@ -6,7 +6,7 @@ import hashlib
 import math
 import os
 import shutil
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from fractions import Fraction
@@ -25,6 +25,7 @@ from facescope.errors import AnalysisError
 from facescope.inspection import InspectedSource
 from facescope.plan import SourceGeometry
 from facescope.planner import FaceObservation
+from facescope.progress import ExecutionControl, ProgressEvent, ProgressStage
 
 YUNET_MODEL_FILENAME: Final[str] = "face_detection_yunet_2023mar.onnx"
 YUNET_MODEL_SHA256: Final[str] = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
@@ -442,6 +443,7 @@ def associate_shot_tracks(
     frame_detections: Sequence[Sequence[_DisplayDetection]],
     *,
     config: TrackingConfig | None = None,
+    check: Callable[[], None] | None = None,
 ) -> list[FaceObservation]:
     """Associate per-frame display detections into strictly shot-local tracks."""
     cfg = TrackingConfig() if config is None else config
@@ -453,6 +455,8 @@ def associate_shot_tracks(
         open_tracks: dict[int, tuple[int, tuple[Fraction, Fraction, Fraction, Fraction]]] = {}
 
         for frame_idx in range(start_frame, end_frame_exclusive):
+            if check is not None and frame_idx % 128 == 0:
+                check()
             open_tracks = {
                 tid: state
                 for tid, state in open_tracks.items()
@@ -514,7 +518,9 @@ def associate_shot_tracks(
     return observations
 
 
-def iter_decoded_bgr_frames(inspected: InspectedSource) -> Generator[NDArray[np.uint8]]:
+def iter_decoded_bgr_frames(
+    inspected: InspectedSource, *, check: Callable[[], None] | None = None
+) -> Generator[NDArray[np.uint8]]:
     """Stream exact presentation-ordered BGR24 frames from an inspected MKV stream."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
@@ -542,7 +548,9 @@ def iter_decoded_bgr_frames(inspected: InspectedSource) -> Generator[NDArray[np.
         "bgr24",
         "-",
     ]
-    with media_pipe(cmd, mode="read", error=AnalysisError, stage="FFmpeg decode") as pipe:
+    with media_pipe(
+        cmd, mode="read", error=AnalysisError, stage="FFmpeg decode", check=check
+    ) as pipe:
         for index in range(expected_frames):
             chunk = pipe.read(frame_bytes)
             if len(chunk) != frame_bytes:
@@ -564,6 +572,7 @@ def analyze_video(
     canvas_size: tuple[int, int] | None = None,
     tracking_config: TrackingConfig | None = None,
     expected_model_sha256: str | None = YUNET_MODEL_SHA256,
+    control: ExecutionControl | None = None,
 ) -> tuple[tuple[tuple[int, int], ...], list[FaceObservation]]:
     """Run presentation-ordered cut detection, face detection, and shot-local tracking."""
     if face_detector is not None:
@@ -609,10 +618,20 @@ def analyze_video(
                     eyes = _invert_canvas_eyes(raw.eyes, transform, box)
                     inverted.append(box if eyes is None else (*box, eyes))
             frame_detections.append(inverted)
+            if control is not None:
+                control.report(
+                    ProgressEvent(
+                        ProgressStage.PLANNING,
+                        len(frame_detections),
+                        inspected.source_geometry.frame_count,
+                    )
+                )
             yield canvas
 
     with (
-        closing(iter_decoded_bgr_frames(inspected)) as decoded,
+        closing(
+            iter_decoded_bgr_frames(inspected, check=None if control is None else control.check)
+        ) as decoded,
         closing(detect_and_yield(decoded)) as canvases,
     ):
         shot_ranges = c_detector.detect_cuts(
@@ -625,5 +644,12 @@ def analyze_video(
         for _ in canvases:
             pass
 
-    observations = associate_shot_tracks(shot_ranges, frame_detections, config=tracking_config)
+    if control is not None:
+        control.check()
+    observations = associate_shot_tracks(
+        shot_ranges,
+        frame_detections,
+        config=tracking_config,
+        check=None if control is None or control.cancel is None else control.check,
+    )
     return shot_ranges, observations

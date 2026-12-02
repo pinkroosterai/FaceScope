@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import cast
@@ -41,6 +41,7 @@ from facescope.planner import (
     select_applied_shot,
     select_refined_motion,
 )
+from facescope.progress import ExecutionControl, ProgressEvent, ProgressStage
 from facescope.solver import solve_refined_candidate, solve_shot_candidate
 
 REFINEMENT_PROFILE_ID = "moving-composition-trial-v1"
@@ -57,10 +58,17 @@ class PlanningResult:
 
 
 def _apply_motion(
-    static: CropPlan, inspected: InspectedSource, profile: MotionProfile, *, strict: bool
+    static: CropPlan,
+    inspected: InspectedSource,
+    profile: MotionProfile,
+    *,
+    strict: bool,
+    check: Callable[[], None] | None,
 ) -> CropPlan:
     shots: list[ShotPlan] = []
     for shot in static.shots:
+        if check is not None:
+            check()
         if not can_consider_motion(shot):
             shots.append(shot)
             continue
@@ -118,11 +126,18 @@ def _attach_eyes(
 
 
 def _apply_refinement(
-    baseline: CropPlan, inspected: InspectedSource, profile: MotionProfile, *, strict: bool
+    baseline: CropPlan,
+    inspected: InspectedSource,
+    profile: MotionProfile,
+    *,
+    strict: bool,
+    check: Callable[[], None] | None,
 ) -> CropPlan:
     shots: list[ShotPlan] = []
     geom = baseline.source_geometry
     for shot in baseline.shots:
+        if check is not None:
+            check()
         if shot.strategy != ShotStrategy.DYNAMIC:
             shots.append(shot)
             continue
@@ -179,6 +194,8 @@ def plan_video(
     strict: bool = False,
     composition: bool = False,
     refine_motion: bool = False,
+    progress: Callable[[ProgressEvent], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> PlanningResult:
     """Analyze media once and plan. Strict mode raises on optimization failures only."""
     if not isinstance(cast(object, policy), PlanningPolicy):
@@ -200,12 +217,16 @@ def plan_video(
         raise PlanValidationError("refine_motion requires AUTO policy")
     resolved_grid = GridSpec(x_step=2, y_step=2) if output_grid is None else output_grid
     output_pixel_format(resolved_grid)
-    inspected = inspect_mkv_source(source_path)
+    control = ExecutionControl(progress, cancel)
+    control.report(ProgressEvent(ProgressStage.PROBING))
+    check = None if cancel is None else control.check
+    inspected = inspect_mkv_source(source_path, check=check)
     target = select_output_raster(inspected.source_geometry, target_dar, resolved_grid)
     check_media_raster(
         target.output_width, target.output_height, label="Output raster", error=PlanValidationError
     )
 
+    control.report(ProgressEvent(ProgressStage.PLANNING, 0, inspected.source_geometry.frame_count))
     started = time.perf_counter()
     shot_ranges, observations = analyze_video(
         inspected,
@@ -215,6 +236,7 @@ def plan_video(
         canvas_size=canvas_size,
         tracking_config=tracking_config,
         expected_model_sha256=expected_model_sha256,
+        control=control if progress is not None or cancel is not None else None,
     )
     analysis_seconds = time.perf_counter() - started
 
@@ -228,9 +250,10 @@ def plan_video(
         shot_ranges=shot_ranges,
         observations=observations,
         weights=importance_weights,
+        check=check,
     )
     if motion_profile is not None:
-        plan = _apply_motion(plan, inspected, motion_profile, strict=strict)
+        plan = _apply_motion(plan, inspected, motion_profile, strict=strict, check=check)
     if composition or refine_motion:
         plan = _attach_eyes(plan, observations, fixed=composition)
     if composition:
@@ -240,8 +263,10 @@ def plan_video(
             composition_profile_id=COMPOSITION_PROFILE_ID,
         )
     if refine_motion and motion_profile is not None:
-        plan = _apply_refinement(plan, inspected, motion_profile, strict=strict)
+        plan = _apply_refinement(plan, inspected, motion_profile, strict=strict, check=check)
+    control.check()
     validate_crop_plan(plan)
+    control.check()
     return PlanningResult(
         plan=plan,
         inspected=inspected,

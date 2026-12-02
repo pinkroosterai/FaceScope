@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from facescope.errors import RenderError, SourceMismatchError, VerificationError
 from facescope.geometry import output_pixel_format
 from facescope.inspection import InspectedSource, inspect_mkv_source
 from facescope.plan import CropPlan, validate_plan_for_source
+from facescope.progress import ExecutionControl, ProgressEvent, ProgressStage
 from facescope.verification import VerificationReport, verify_rendered_output
 
 
@@ -37,7 +39,7 @@ class ReplayResult:
     render_seconds: float
 
 
-def preflight_replay_capabilities() -> tuple[str, str]:
+def preflight_replay_capabilities(*, check: Callable[[], None] | None = None) -> tuple[str, str]:
     """Verify ffmpeg, ffprobe, libx264, and required filters are available."""
     ffmpeg_bin = shutil.which("ffmpeg")
     ffprobe_bin = shutil.which("ffprobe")
@@ -49,6 +51,7 @@ def preflight_replay_capabilities() -> tuple[str, str]:
         error=RenderError,
         stage="FFmpeg encoder query",
         timeout=30,
+        check=check,
     )
     if enc_proc.returncode != 0 or b"libx264" not in enc_proc.stdout:
         raise RenderError("FFmpeg lacks required 'libx264' encoder")
@@ -58,6 +61,7 @@ def preflight_replay_capabilities() -> tuple[str, str]:
         error=RenderError,
         stage="FFmpeg filter query",
         timeout=30,
+        check=check,
     )
     if flt_proc.returncode != 0:
         raise RenderError("Unable to query FFmpeg filters")
@@ -68,13 +72,19 @@ def preflight_replay_capabilities() -> tuple[str, str]:
     return ffmpeg_bin, ffprobe_bin
 
 
-def _sendcmd_script(plan: CropPlan, inspected: InspectedSource) -> str:
+def _sendcmd_script(
+    plan: CropPlan, inspected: InspectedSource, *, check: Callable[[], None] | None = None
+) -> str:
     lines: list[str] = []
     pts_times = inspected.frame_pts_times
     previous: int | None = None
     for shot in plan.shots:
         tops = shot.applied_tops or (int(shot.crop_at_frame(shot.start_frame).top),)
+        if check is not None:
+            check()
         for frame, top in enumerate(tops, start=shot.start_frame):
+            if check is not None and frame % 128 == 0:
+                check()
             if previous is not None and top != previous:
                 # Place the command strictly between adjacent MKV presentation times.
                 midpoint_us = round((pts_times[frame - 1] + pts_times[frame]) * 500_000)
@@ -91,8 +101,13 @@ def replay_crop_plan(
     encoding: EncodingConfig | None = None,
     verify: bool = True,
     luma_tolerance: float = 4.0,
+    progress: Callable[[ProgressEvent], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> ReplayResult:
     """Revalidate a saved plan against source bytes/stream, render once, verify, and publish."""
+    control = ExecutionControl(progress, cancel)
+    check = None if cancel is None else control.check
+    control.report(ProgressEvent(ProgressStage.PROBING))
     src_path = Path(source_path)
     dest_path = Path(destination_path)
 
@@ -113,9 +128,9 @@ def replay_crop_plan(
         error=RenderError,
     )
     check_frame_count(plan.source_geometry.frame_count, error=RenderError)
-    ffmpeg_bin, _ = preflight_replay_capabilities()
-    validate_plan_for_source(plan, src_path)
-    inspected = inspect_mkv_source(src_path)
+    ffmpeg_bin, _ = preflight_replay_capabilities(check=check)
+    validate_plan_for_source(plan, src_path, check=check)
+    inspected = inspect_mkv_source(src_path, check=check)
     if inspected.stream_identity != plan.stream:
         raise SourceMismatchError(
             f"Stream mismatch: plan binds {plan.stream}, source has {inspected.stream_identity}"
@@ -143,9 +158,10 @@ def replay_crop_plan(
     candidate_path = Path(raw_candidate)
 
     try:
+        control.report(ProgressEvent(ProgressStage.ENCODING))
         started = time.perf_counter()
         with tempfile.TemporaryDirectory() as cmd_dir:
-            commands = _sendcmd_script(plan, inspected)
+            commands = _sendcmd_script(plan, inspected, check=check)
             if commands:
                 (Path(cmd_dir) / "commands.txt").write_text(commands, encoding="utf-8")
 
@@ -208,7 +224,9 @@ def replay_crop_plan(
                 cmd.extend(["-chroma_sample_location", inspected.color.chroma_location])
             cmd.extend(["-map_chapters", "0", "-map_metadata", "0", str(candidate_path)])
 
-            proc = run_media(cmd, cwd=cmd_dir, error=RenderError, stage="FFmpeg replay")
+            proc = run_media(
+                cmd, cwd=cmd_dir, error=RenderError, stage="FFmpeg replay", check=check
+            )
             if proc.returncode != 0:
                 detail = proc.stderr.decode("utf-8", errors="replace").strip()
                 detail = detail or f"exit code {proc.returncode}"
@@ -218,11 +236,13 @@ def replay_crop_plan(
 
         report: VerificationReport | None = None
         if verify:
+            control.report(ProgressEvent(ProgressStage.VERIFYING))
             report = verify_rendered_output(
                 inspected,
                 plan,
                 candidate_path,
                 luma_tolerance=luma_tolerance,
+                control=control if progress is not None or cancel is not None else None,
             )
             if not report.passed:
                 failures = [f"{c.name}: {c.detail}" for c in report.checks if not c.passed]
@@ -230,6 +250,7 @@ def replay_crop_plan(
                     "Rendered output failed independent verification: " + "; ".join(failures)
                 )
 
+        control.check()
         os.replace(candidate_path, dest_resolved)
         return ReplayResult(
             output_path=dest_path,

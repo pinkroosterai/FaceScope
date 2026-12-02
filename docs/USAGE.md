@@ -37,6 +37,39 @@ normal conversions; use `inspect_mkv_source` to check a source independently.
 The exported geometry, solver evidence, and diagnostic helpers are lower-level
 building blocks, not necessary to integrate the library.
 
+## Scan before planning
+
+```python
+from facescope import ProbeStatus, probe_media
+
+scan = probe_media("episode.mkv", processed_tag="WIDESCREENARR_PROCESSED")
+if scan.status == ProbeStatus.ALREADY_PROCESSED:
+    print("Already processed")
+```
+
+The verdict is a standalone screening hint, not a promise that `plan_video` will accept
+the file. `MediaProbeResult` keeps the observed stream inventory, SAR/DAR, duration and
+rates, bitmap subtitle codecs, and timing hints separate from the verdict. Missing
+values and an inconclusive timing sample can be `None`. `REMUX_NEEDED` identifies an
+MP4 or AVI candidate; it does not remux the source or guarantee that stream copy works.
+The processed marker is a case-insensitive container tag key with value `1`; pass
+`REMASTERARR_PROCESSED` to look for RemasterArr's marker instead.
+
+A pillarbox hint requires four of five short samples to agree on a chroma-aligned
+stored-pixel crop with near-symmetric side bars. Use `sample_pillarbox=False` to skip
+that sampling. The fingerprint hashes the file size and the first and last 64 KiB for
+batch scanning; replay still uses the full source hash and strict validation.
+
+## Progress and cancellation
+
+`probe_media`, `plan_video`, and `replay_crop_plan` accept `progress=callback` and
+`cancel=predicate` as optional keyword arguments. The callback receives a `ProgressEvent`
+with its stage and, when available, frame counters. Stage transitions are immediate;
+updates within a stage are spaced by at least 500 ms. A true cancellation predicate
+raises `CancelledError`, reaps active media processes, and prevents publication of a
+partial replay. Python work checks cooperatively; a caller-supplied detector or a
+solver call cannot be interrupted mid-call. Keep both hooks fast and non-blocking.
+
 ## Save and replay without the detector
 
 ```python

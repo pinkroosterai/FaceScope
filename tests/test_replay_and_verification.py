@@ -6,7 +6,7 @@ import hashlib
 import json
 import socket
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -18,6 +18,7 @@ from numpy.typing import NDArray
 import facescope.renderer as renderer
 from facescope import (
     AdaptiveCutDetector,
+    CancelledError,
     CompositionReason,
     CropPlan,
     CropReason,
@@ -28,6 +29,8 @@ from facescope import (
     InspectionError,
     PlanningPolicy,
     PlanValidationError,
+    ProgressEvent,
+    ProgressStage,
     RawDetection,
     RefinementReason,
     ShotStrategy,
@@ -77,6 +80,46 @@ class _MarkerDetector:
                 confidence=0.95,
             )
         ]
+
+
+def test_public_stage_hooks_and_atomic_cancel(tmp_path: Path) -> None:
+    source = tmp_path / "source.mkv"
+    _run_ffmpeg("-f", "lavfi", "-i", "testsrc2=s=160x120:d=0.25", "-c:v", "ffv1", str(source))
+    detector = _MarkerDetector((160, 120))
+    events: list[ProgressEvent] = []
+    plan = plan_video(source, face_detector=detector, progress=events.append).plan
+    assert list(dict.fromkeys(event.stage for event in events)) == [
+        ProgressStage.PROBING,
+        ProgressStage.PLANNING,
+    ]
+    with pytest.raises(CancelledError):
+        plan_video(source, face_detector=detector, cancel=lambda: True)
+    dest = tmp_path / "out.mkv"
+    sentinel = b"existing destination"
+    dest.write_bytes(sentinel)
+    stages = (ProgressStage.PROBING, ProgressStage.ENCODING, ProgressStage.VERIFYING)
+    for stage in stages:
+        events.clear()
+        with pytest.raises(CancelledError):
+            replay_crop_plan(
+                plan,
+                source,
+                dest,
+                progress=events.append,
+                cancel=lambda stage=stage: bool(events) and events[-1].stage == stage,
+            )
+        assert events[-1].stage == stage
+        assert dest.read_bytes() == sentinel
+        assert not list(tmp_path.glob(".out.mkv.*.tmp.mkv"))
+
+    def fail(event: ProgressEvent) -> None:
+        if event.stage == ProgressStage.VERIFYING:
+            raise OSError("caller progress failure")
+
+    with pytest.raises(OSError, match="caller progress failure"):
+        replay_crop_plan(plan, source, dest, progress=fail)
+    assert dest.read_bytes() == sentinel
+    assert not list(tmp_path.glob(".out.mkv.*.tmp.mkv"))
 
 
 def _build_rich_cut_offset_fixture(tmp_path: Path) -> Path:
@@ -473,8 +516,10 @@ def test_dynamic_replay_matches_independent_row_and_time_markers(
         saved = dest.read_bytes()
         original_schedule = renderer._sendcmd_script  # pyright: ignore[reportPrivateUsage]
 
-        def late_schedule(_plan: CropPlan, facts: InspectedSource) -> str:
-            schedule = original_schedule(plan, facts)
+        def late_schedule(
+            _plan: CropPlan, facts: InspectedSource, *, check: Callable[[], None] | None = None
+        ) -> str:
+            schedule = original_schedule(plan, facts, check=check)
             cut = round((facts.frame_pts_times[5] + facts.frame_pts_times[6]) * 500_000)
             late_cut = round((facts.frame_pts_times[6] + facts.frame_pts_times[7]) * 500_000)
             assert f"{cut}us crop y {hold};" in schedule
