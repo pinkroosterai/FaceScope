@@ -662,6 +662,15 @@ def test_dynamic_replay_matches_independent_row_and_time_markers(
         assert [c.name for c in wrong_report.checks if not c.passed] == ["picture_markers"]
 
     if sar == 1:
+        overridden = load_plan_json(dump_plan_json(plan.with_center_crop_override([0, 1])))
+        assert overridden.shots[2] == plan.shots[2]
+        for original, centered in zip(plan.shots[:2], overridden.shots[:2], strict=True):
+            assert centered.protected_regions == original.protected_regions
+            assert not centered.applied_tops and not centered.original_motion_tops
+            assert centered.composed_top is None and centered.refinement_reason is None
+            assert centered.composition_reason == CompositionReason.CENTER_OVERRIDE
+        centered = replay_crop_plan(overridden, source, tmp_path / "centered.mkv", encoding=cfg)
+        assert centered.verification is not None and centered.verification.passed
         saved = dest.read_bytes()
         original_schedule = renderer._sendcmd_script  # pyright: ignore[reportPrivateUsage]
 

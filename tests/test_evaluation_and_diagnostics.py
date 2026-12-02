@@ -24,6 +24,7 @@ from facescope import (
     PlanningPolicy,
     RawDetection,
     RefinementReason,
+    ReviewFlag,
     SourceGeometry,
     SourceIdentity,
     SourceMismatchError,
@@ -40,6 +41,7 @@ from facescope import (
     render_composition_frame,
     render_four_path_frame,
     render_motion_refinement_frame,
+    render_review_stills,
     replay_crop_plan,
 )
 from facescope.inspection import ColorInterpretation
@@ -143,6 +145,38 @@ def test_off_center_evaluation_retains_whole_face_where_center_clips(tmp_path: P
     assert overlay.shape == (240, 320, 3)
     assert panel.shape[0] == 240
     assert panel.shape[1] > 320
+
+
+def test_review_stills_are_capped_sorted_and_source_bound(tmp_path: Path) -> None:
+    source = tmp_path / "reviews.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=128x128:r=24",
+        "-frames:v",
+        "18",
+        "-c:v",
+        "ffv1",
+        str(source),
+    )
+    native = plan_video(source, face_detector=_MarkerDetector((128, 128)))
+    single = native.plan.shots[0]
+    ranges = [(i, i + 1) for i in range(13)] + [(13, 16), (16, 18)]
+    plan = replace(
+        native.plan,
+        shots=tuple(replace(single, start_frame=a, end_frame_exclusive=b) for a, b in ranges),
+    )
+    stills = render_review_stills(plan, source)
+    assert [still.shot_index for still in stills] == [13, 14, *range(10)]
+    assert [still.review.frame_index for still in stills] == [14, 17, *range(10)]
+    assert all(still.review.flags == (ReviewFlag.NO_FACES_DETECTED,) for still in stills)
+    image = stills[0].image
+    assert image.dtype == np.uint8 and image.shape[0] == 128 and image.shape[1] > 128
+    # Change the bound bytes without changing the decodable stream.
+    stale = replace(plan, source=replace(plan.source, byte_size=plan.source.byte_size + 1))
+    with pytest.raises(SourceMismatchError, match="source does not match"):
+        render_review_stills(stale, source)
 
 
 def test_infeasible_shot_evaluation_reports_clipping_and_zero_travel() -> None:

@@ -81,6 +81,44 @@ verify that container tag with value `1`. The key must start with an ASCII
 letter and have at most 64 ASCII letters, digits or underscores. FaceScope
 adds no processed tag unless requested; input metadata is still copied.
 
+## Reviewing a crop plan
+
+`shot.review()` reports evidence about the **applied** crop, including saved
+motion or composition. It is not an approval decision:
+
+- `no_faces_detected`: the plan records a no-face outcome. A legacy shot
+  with no saved boxes and no known no-face outcome instead has
+  `evidence_available=False` and no flags.
+- `multiple_faces_cropped`: at least one box crosses the crop on a frame
+  with two or more saved face tracks.
+- `low_detection_score`: at least one saved detector score is below 0.70.
+- `edge_clipping_risk`: at least one saved box crosses an edge or is within
+  two display pixels of it.
+
+The flags describe retained evidence, which may be sampled on long shots;
+they do not guarantee that all faces were observed. Thresholds are
+heuristics, not calibrated detection probabilities.
+
+`render_review_stills(plan, source)` returns at most 12 annotated BGR images,
+longest flagged shots first (ties use shot order). Each still shows the
+applied and center crops alongside available face boxes. It shows the first
+frame with actual clipping, otherwise the first low-score or edge-risk
+frame, in that order. No-face shots use the midpoint.
+
+```python
+from facescope import render_review_stills, replay_crop_plan
+
+stills = render_review_stills(plan, source)
+# After review, center only the first shot (indices are zero-based).
+centered = plan.with_center_crop_override([0])
+replay_crop_plan(centered, source, "center-reviewed.mkv")
+```
+
+Omit the indices to center every shot. The override preserves the source
+binding and saved observations, clears the selected shots' motion and
+composition placements, and recomputes clipping evidence. Unselected
+shots are unchanged. Neither the override nor replay reruns detection.
+
 ## Progress and cancellation
 
 `probe_media`, `plan_video`, and `replay_crop_plan` accept `progress=callback` and

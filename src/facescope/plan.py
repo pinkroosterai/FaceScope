@@ -8,14 +8,14 @@ import os
 import re
 from bisect import bisect_right
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from fractions import Fraction
 from pathlib import Path
 from typing import Final, NoReturn, cast
 
 from facescope.errors import PlanValidationError, PlanVersionError, SourceMismatchError
-from facescope.geometry import legal_crop_tops, select_crop_height
+from facescope.geometry import centered_crop_top, legal_crop_tops, select_crop_height
 from facescope.rationals import (
     encode_rational,
     parse_rational,
@@ -50,6 +50,7 @@ class CompositionReason(StrEnum):
 
     ADJUSTED = "adjusted"
     MOVING_UNCHANGED = "moving_unchanged"
+    CENTER_OVERRIDE = "center_override"
     NO_USABLE_EYES = "no_usable_eyes"
     NO_IMPROVEMENT = "no_improvement"
 
@@ -76,6 +77,34 @@ class CropReason(StrEnum):
     SOLVER_FAILED = "solver_failed"
     INVALID_CANDIDATE = "invalid_candidate"
     ANALYSIS_WINDOW_EXCEEDED = "analysis_window_exceeded"
+    CENTER_OVERRIDE = "center_override"
+    CENTER_OVERRIDE_NO_FACES = "center_override_no_faces"
+
+
+_CENTER_OVERRIDES = (CropReason.CENTER_OVERRIDE, CropReason.CENTER_OVERRIDE_NO_FACES)
+_KNOWN_NO_FACES = (
+    CropReason.CENTERED_NO_FACES,
+    CropReason.ANALYSIS_WINDOW_EXCEEDED,
+    CropReason.CENTER_OVERRIDE_NO_FACES,
+)
+
+
+class ReviewFlag(StrEnum):
+    """Review evidence about the applied crop, not an approval decision."""
+
+    NO_FACES_DETECTED = "no_faces_detected"
+    MULTIPLE_FACES_CROPPED = "multiple_faces_cropped"
+    LOW_DETECTION_SCORE = "low_detection_score"
+    EDGE_CLIPPING_RISK = "edge_clipping_risk"
+
+
+@dataclass(frozen=True, slots=True)
+class ShotReview:
+    """Evidence availability, flags and a representative frame when flagged."""
+
+    evidence_available: bool
+    flags: tuple[ReviewFlag, ...] = ()
+    frame_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +270,79 @@ class ShotPlan:
             return self.crop
         return AppliedRect(self.crop.left, top, self.crop.right, top + self.crop.height)
 
+    def review(self) -> ShotReview:
+        """Derive flags from saved face observations and the actual applied crop."""
+        if not self.protected_regions:
+            if self.reason in _KNOWN_NO_FACES:
+                return ShotReview(
+                    True,
+                    (ReviewFlag.NO_FACES_DETECTED,),
+                    (self.start_frame + self.end_frame_exclusive) // 2,
+                )
+            return ShotReview(False)
+
+        first_track: dict[int, int] = {}
+        multiple: set[int] = set()
+        clipped: set[int] = set()
+        low: int | None = None
+        edge: int | None = None
+        for region in self.protected_regions:
+            frame = region.frame_index
+            if first_track.setdefault(frame, region.track_id) != region.track_id:
+                multiple.add(frame)
+            crop = self.crop_at_frame(frame)
+            clearance = min(
+                region.left - crop.left,
+                crop.right - region.right,
+                region.top - crop.top,
+                crop.bottom - region.bottom,
+            )
+            if clearance < 0:
+                clipped.add(frame)
+            if clearance <= 2:
+                edge = frame if edge is None else min(edge, frame)
+            if region.confidence < Fraction(7, 10):
+                low = frame if low is None else min(low, frame)
+
+        flags: list[ReviewFlag] = []
+        if not clipped.isdisjoint(multiple):
+            flags.append(ReviewFlag.MULTIPLE_FACES_CROPPED)
+        if low is not None:
+            flags.append(ReviewFlag.LOW_DETECTION_SCORE)
+        if edge is not None:
+            flags.append(ReviewFlag.EDGE_CLIPPING_RISK)
+        representative = min(clipped) if clipped else low if low is not None else edge
+        return ShotReview(True, tuple(flags), representative)
+
+
+def _center_shot(
+    shot: ShotPlan, geometry: SourceGeometry, *, composition_enabled: bool
+) -> ShotPlan:
+    height = int(shot.crop.height)
+    top = Fraction(centered_crop_top(geometry, height))
+    bottom = top + height
+    clips: list[ClippedObservation] = []
+    for region in shot.protected_regions:
+        overlap = max(Fraction(0), min(region.bottom, bottom) - max(region.top, top))
+        retained = overlap / (region.bottom - region.top)
+        if retained < 1:
+            clips.append(
+                ClippedObservation(region.frame_index, region.track_id, retained, region.weight)
+            )
+    no_faces = not shot.protected_regions and shot.reason in _KNOWN_NO_FACES
+    return replace(
+        shot,
+        strategy=ShotStrategy.STATIC,
+        crop=replace(shot.crop, top=top, bottom=bottom),
+        reason=CropReason.CENTER_OVERRIDE_NO_FACES if no_faces else CropReason.CENTER_OVERRIDE,
+        clipped_observations=tuple(clips),
+        applied_tops=(),
+        composition_reason=CompositionReason.CENTER_OVERRIDE if composition_enabled else None,
+        composed_top=None,
+        refinement_reason=None,
+        original_motion_tops=(),
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class CropPlan:
@@ -267,6 +369,31 @@ class CropPlan:
     def crop_at_frame(self, frame_index: int) -> AppliedRect:
         """Return the applied rectangle at a presentation frame in this validated plan."""
         return self.shot_at_frame(frame_index).crop_at_frame(frame_index)
+
+    def with_center_crop_override(self, shot_indices: list[int] | None = None) -> CropPlan:
+        """Return a source-bound plan with selected (or all) shots centered without detection."""
+        validate_crop_plan(self)
+        indices: set[int] = set()
+        for raw in shot_indices if shot_indices is not None else range(len(self.shots)):
+            index = require_non_negative_int(raw, field="shot index")
+            if index >= len(self.shots):
+                raise PlanValidationError(f"shot index {index} is outside plan")
+            indices.add(index)
+        overridden = replace(
+            self,
+            shots=tuple(
+                _center_shot(
+                    shot,
+                    self.source_geometry,
+                    composition_enabled=self.composition_profile_id is not None,
+                )
+                if index in indices
+                else shot
+                for index, shot in enumerate(self.shots)
+            ),
+        )
+        validate_crop_plan(overridden)
+        return overridden
 
 
 def compute_source_identity(
@@ -466,6 +593,7 @@ def _validate_shot(
         CropReason.CENTERED_NO_FACES,
         CropReason.ALL_FACES_RETAINED,
         CropReason.INFEASIBLE_BEST_RETENTION,
+        *_CENTER_OVERRIDES,
     ):
         raise PlanValidationError(f"{prefix}.reason requires automatic planning policy")
     if dynamic:
@@ -496,6 +624,15 @@ def _validate_shot(
             raise PlanValidationError(f"{field} must be a different legal aligned row")
     elif shot.composed_top is not None:
         raise PlanValidationError(f"{prefix}.composed_top requires an adjusted composition")
+
+    overridden = shot.reason in _CENTER_OVERRIDES
+    if overridden:
+        if shot.crop.top != centered_crop_top(source_geom, crop_height):
+            raise PlanValidationError(f"{prefix} center override must use the aligned center row")
+        if composition_enabled and reason != CompositionReason.CENTER_OVERRIDE:
+            raise PlanValidationError(f"{prefix} center override cannot have applied composition")
+    elif reason == CompositionReason.CENTER_OVERRIDE:
+        raise PlanValidationError(f"{prefix}.composition_reason requires center override")
 
     refinement = cast(object, shot.refinement_reason)
     if refinement_enabled and dynamic:
@@ -537,9 +674,9 @@ def _validate_shot(
         if reg.eye_midpoint_y is not None:
             field = f"{reg_prefix}.eye_midpoint_y"
             eye_y = require_non_negative_rational(reg.eye_midpoint_y, field=field)
-            if not (composition_enabled or (refinement_enabled and dynamic)) or not (
-                r_top <= eye_y < r_bottom
-            ):
+            if not (
+                composition_enabled or (refinement_enabled and (dynamic or overridden))
+            ) or not (r_top <= eye_y < r_bottom):
                 raise PlanValidationError(
                     f"{field} requires composition evidence and must lie in the box"
                 )
@@ -551,7 +688,7 @@ def _validate_shot(
                 f"{reg_prefix}.confidence must be <= 1, got {encode_rational(conf)}"
             )
 
-    if composition_enabled and not dynamic:
+    if composition_enabled and not dynamic and not overridden:
         if has_eyes == (reason == CompositionReason.NO_USABLE_EYES):
             raise PlanValidationError(f"{prefix}.composition_reason and eye evidence disagree")
 
@@ -580,12 +717,20 @@ def _validate_shot(
             )
         require_positive_rational(clip.weight, field=f"{clip_prefix}.weight")
 
-    if shot.reason == CropReason.CENTERED_NO_FACES and shot.protected_regions:
+    if (
+        shot.reason in (CropReason.CENTERED_NO_FACES, CropReason.CENTER_OVERRIDE_NO_FACES)
+        and shot.protected_regions
+    ):
         raise PlanValidationError(
-            f"{prefix} with reason 'centered_no_faces' cannot carry protected_regions"
+            f"{prefix} with reason {shot.reason.value!r} cannot carry protected_regions"
         )
     if (
-        shot.reason in (CropReason.CENTERED_NO_FACES, CropReason.ALL_FACES_RETAINED)
+        shot.reason
+        in (
+            CropReason.CENTERED_NO_FACES,
+            CropReason.CENTER_OVERRIDE_NO_FACES,
+            CropReason.ALL_FACES_RETAINED,
+        )
         and shot.clipped_observations
     ):
         raise PlanValidationError(

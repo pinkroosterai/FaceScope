@@ -5,6 +5,10 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+from collections.abc import Iterator
+from contextlib import closing
+from dataclasses import dataclass, replace
+from heapq import nsmallest
 from pathlib import Path
 from typing import cast
 
@@ -14,11 +18,66 @@ from numpy.typing import NDArray
 
 from facescope._media import media_pipe
 from facescope.analysis import iter_decoded_bgr_frames
-from facescope.errors import PlanValidationError, RenderError
+from facescope.errors import PlanValidationError, RenderError, SourceMismatchError
 from facescope.evaluation import COMPARISON_LABELS, comparison_paths
 from facescope.geometry import centered_crop_top, select_crop_height
-from facescope.inspection import inspect_mkv_source
-from facescope.plan import CropPlan, ShotPlan, validate_plan_for_source
+from facescope.inspection import inspect_mkv_source, inspect_standalone_source
+from facescope.plan import (
+    CropPlan,
+    ShotPlan,
+    ShotReview,
+    validate_crop_plan,
+    validate_plan_for_source,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewStill:
+    """One flagged shot's annotated comparison in display-space BGR pixels."""
+
+    shot_index: int
+    review: ShotReview
+    image: NDArray[np.uint8]
+
+
+def render_review_stills(
+    plan: CropPlan, source_path: str | os.PathLike[str]
+) -> tuple[ReviewStill, ...]:
+    """Decode up to the last selected frame and return at most 12 stills, longest shot first."""
+    validate_crop_plan(plan)
+
+    def candidates() -> Iterator[tuple[int, int, ShotReview]]:
+        for index, shot in enumerate(plan.shots):
+            review = shot.review()
+            if review.frame_index is not None:
+                yield (shot.start_frame - shot.end_frame_exclusive, index, review)
+
+    selected = nsmallest(12, candidates(), key=lambda row: (row[0], row[1]))
+    if not selected:
+        return ()
+    inspected = inspect_standalone_source(Path(source_path), max_frames=None, check=None)
+    if (
+        inspected.source_identity != plan.source
+        or inspected.stream_identity != plan.stream
+        or inspected.source_geometry != replace(plan.source_geometry, active_x=0, active_width=None)
+    ):
+        raise SourceMismatchError("Review still source does not match the plan binding")
+
+    pending = {review.frame_index: (index, review) for _, index, review in selected}
+    rendered: dict[int, ReviewStill] = {}
+    with closing(iter_decoded_bgr_frames(inspected)) as decoded:
+        for frame_index, frame in enumerate(decoded):
+            match = pending.pop(frame_index, None)
+            if match is None:
+                continue
+            index, review = match
+            image = render_comparison_frame(frame, frame_index=frame_index, plan=plan)
+            rendered[index] = ReviewStill(index, review, image)
+            if not pending:
+                break
+    if pending:
+        raise RenderError("Source ended before all selected review frames were decoded")
+    return tuple(rendered[index] for _, index, _ in selected)
 
 
 def _shot_index_for_frame(plan: CropPlan, frame_index: int) -> tuple[int, ShotPlan]:
@@ -98,9 +157,6 @@ def draw_debug_overlay(
     )
 
     # Protected regions and weights observed at frame_index
-    clipped_by_track = {
-        (c.frame_index, c.track_id): c.retained_fraction for c in shot.clipped_observations
-    }
     for reg in shot.protected_regions:
         if reg.frame_index != frame_index:
             continue
@@ -108,12 +164,13 @@ def draw_debug_overlay(
         y0 = round(float(reg.top))
         x1 = round(float(reg.right) * scale_x)
         y1 = round(float(reg.bottom))
-        clipped_frac = clipped_by_track.get((reg.frame_index, reg.track_id))
-        color = (40, 60, 255) if clipped_frac is not None else (255, 80, 220)
+        overlap = max(0, min(reg.bottom, crop.bottom) - max(reg.top, crop.top))
+        retained = overlap / (reg.bottom - reg.top)
+        color = (40, 60, 255) if retained < 1 else (255, 80, 220)
         cv2.rectangle(display_frame, (x0, y0), (x1, y1), color, 2)
         label = f"T{reg.track_id} w={float(reg.weight):.2f} c={float(reg.confidence):.2f}"
-        if clipped_frac is not None:
-            label += f" clip={float(clipped_frac):.2f}"
+        if retained < 1:
+            label += f" retained={float(retained):.2f}"
         cv2.putText(
             display_frame,
             label,

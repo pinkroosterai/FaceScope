@@ -24,7 +24,9 @@ from facescope import (
     PlanVersionError,
     ProtectedRegionEvidence,
     RefinementReason,
+    ReviewFlag,
     ShotPlan,
+    ShotReview,
     ShotStrategy,
     SourceGeometry,
     SourceIdentity,
@@ -167,6 +169,57 @@ def test_import_and_roundtrip_without_console_output(capsys: pytest.CaptureFixtu
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == ""
+
+
+def test_review_uses_applied_crop_and_distinguishes_missing_evidence() -> None:
+    plan = _sample_anamorphic_plan()
+    empty, clean, clipped = plan.shots
+    assert empty.review() == ShotReview(True, (ReviewFlag.NO_FACES_DETECTED,), 4)
+    assert clean.review() == ShotReview(True)
+    assert replace(clean, protected_regions=()).review() == ShotReview(False)
+    assert clipped.review() == ShotReview(
+        True, (ReviewFlag.MULTIPLE_FACES_CROPPED, ReviewFlag.EDGE_CLIPPING_RISK), 15
+    )
+    box = clean.protected_regions[0]
+    low = replace(box, confidence=Fraction(69, 100))
+    edge = replace(box, top=clean.crop.top + 2, frame_index=8, confidence=Fraction(7, 10))
+    assert replace(clean, protected_regions=(edge, low)).review() == ShotReview(
+        True, (ReviewFlag.LOW_DETECTION_SCORE, ReviewFlag.EDGE_CLIPPING_RISK), 9
+    )
+    # A composed top, not the original static reference or saved clipping list, drives review.
+    moved = replace(clean, composed_top=40)
+    assert moved.review() == ShotReview(True, (ReviewFlag.EDGE_CLIPPING_RISK,), 9)
+    separated = replace(
+        clipped,
+        protected_regions=(
+            clipped.protected_regions[0],
+            replace(clipped.protected_regions[1], frame_index=16),
+        ),
+    )
+    assert separated.review().flags == (ReviewFlag.EDGE_CLIPPING_RISK,)
+
+
+def test_center_override_preserves_source_and_unselected_shots() -> None:
+    plan = _sample_anamorphic_plan()
+    single = plan.with_center_crop_override([1])
+    assert single.source == plan.source and single.stream == plan.stream
+    assert single.shots[0] is plan.shots[0] and single.shots[2] is plan.shots[2]
+    selected = single.shots[1]
+    assert selected.crop.top == 56 and selected.reason == CropReason.CENTER_OVERRIDE
+    assert selected.protected_regions == plan.shots[1].protected_regions
+    assert selected.clipped_observations[0].retained_fraction == Fraction(7, 10)
+    assert selected.review().flags == (ReviewFlag.EDGE_CLIPPING_RISK,)
+    several = plan.with_center_crop_override([2, 0, 0])
+    assert several.shots[1] is plan.shots[1]
+    assert several.shots[0].review() == plan.shots[0].review()
+    all_shots = plan.with_center_crop_override()
+    assert all(shot.crop.top == 56 for shot in all_shots.shots)
+    assert load_plan_json(dump_plan_json(all_shots)) == all_shots
+    assert plan.with_center_crop_override([]) == plan
+    invalid_indices: tuple[list[int], ...] = ([3], [-1], [True])
+    for invalid in invalid_indices:
+        with pytest.raises(PlanValidationError, match="shot index"):
+            plan.with_center_crop_override(invalid)
 
 
 def test_canonical_rational_encoding_in_json() -> None:
