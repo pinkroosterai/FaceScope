@@ -8,6 +8,10 @@ and replay it later without the model.
 
 ## Fixed center crop vs. FaceScope
 
+[Download the 8-second comparison (MP4)](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/center-vs-facescope.mp4) ·
+[Upper-edge comparison still (PNG)](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/upper-edge-comparison.png) ·
+[Centered control still (PNG)](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/centered-comparison.png)
+
 The controlled demo uses two original, synthetic 4:3 shots. All panels use the
 same source frames. The source panel shows YuNet's actual detected face box, a
 dashed center crop and FaceScope's solid applied crop. The outputs use the same
