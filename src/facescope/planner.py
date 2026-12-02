@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 
-from facescope.errors import PlanValidationError
+from facescope.errors import InvalidCandidateError, PlanValidationError
 from facescope.geometry import (
     centered_crop_top,
     legal_crop_tops,
     select_crop_height,
     select_output_raster,
 )
+from facescope.motion import measure_motion
 from facescope.plan import (
     PLAN_SCHEMA_VERSION,
     AppliedRect,
@@ -35,6 +36,7 @@ from facescope.rationals import (
     require_non_negative_int,
     require_non_negative_rational,
     require_positive_rational,
+    require_strict_int,
 )
 
 
@@ -276,6 +278,78 @@ def plan_static_shot(
     )
 
 
+def can_consider_motion(static: ShotPlan) -> bool:
+    """Whether the exact static decision leaves evidence to rescue in a moveable shot."""
+    return static.end_frame_exclusive - static.start_frame > 1 and bool(static.clipped_observations)
+
+
+def select_applied_shot(
+    static: ShotPlan,
+    candidate_tops: Sequence[int],
+    *,
+    source_geometry: SourceGeometry,
+    shot_timestamps: Sequence[Fraction],
+    max_speed: Fraction,
+    max_acceleration: Fraction,
+) -> ShotPlan:
+    """Judge aligned rows against an exact Phase 1 shot, independent of solver scores.
+
+    Invalid optimizer output raises InvalidCandidateError. A valid non-gain takes the
+    exact static rectangle and evidence with an insufficient-gain reason.
+    """
+    if not can_consider_motion(static):
+        return static
+    speed_limit = require_positive_rational(max_speed, field="max_speed")
+    accel_limit = require_positive_rational(max_acceleration, field="max_acceleration")
+    if len(shot_timestamps) != static.end_frame_exclusive - static.start_frame:
+        raise PlanValidationError("Expected one timestamp per shot frame")
+    if len(candidate_tops) != len(shot_timestamps):
+        raise InvalidCandidateError("Candidate must cover every shot frame")
+    height = int(static.crop.height)
+    legal = legal_crop_tops(source_geometry, height)
+    tops: list[int] = []
+    for i, raw_top in enumerate(candidate_tops):
+        try:
+            top = require_strict_int(raw_top, field=f"candidate_tops[{i}]")
+        except PlanValidationError as exc:
+            raise InvalidCandidateError(str(exc)) from exc
+        if top not in legal:
+            raise InvalidCandidateError(
+                f"Candidate top at shot offset {i} is out of bounds or off-grid"
+            )
+        tops.append(top)
+    motion = measure_motion(tops, shot_timestamps, height)
+    if motion.peak_speed is not None and motion.peak_speed > speed_limit:
+        raise InvalidCandidateError("Aligned candidate exceeds speed limit")
+    if motion.peak_acceleration is not None and motion.peak_acceleration > accel_limit:
+        raise InvalidCandidateError("Aligned candidate exceeds acceleration limit")
+
+    static_top = int(static.crop.top)
+    gain = Fraction(0)
+    clipped: list[ClippedObservation] = []
+    rescues: set[tuple[int, int]] = set()
+    for reg in static.protected_regions:
+        baseline = retained_vertical_fraction(reg.top, reg.bottom, static_top, height)
+        top = tops[reg.frame_index - static.start_frame]
+        applied = retained_vertical_fraction(reg.top, reg.bottom, top, height)
+        gain += reg.weight * (applied - baseline)
+        if applied < 1:
+            clipped.append(ClippedObservation(reg.frame_index, reg.track_id, applied, reg.weight))
+        elif baseline < 1:
+            rescues.add((reg.frame_index, reg.track_id))
+
+    sustained = any((frame + 1, track) in rescues for frame, track in rescues)
+    if gain <= 0 or len(clipped) > len(static.clipped_observations) or not sustained:
+        return replace(static, reason=CropReason.INSUFFICIENT_GAIN)
+    return replace(
+        static,
+        strategy=ShotStrategy.DYNAMIC,
+        reason=CropReason.MOTION_SELECTED,
+        applied_tops=tuple(tops),
+        clipped_observations=tuple(clipped),
+    )
+
+
 def plan_static_shots(
     *,
     source: SourceIdentity,
@@ -289,6 +363,12 @@ def plan_static_shots(
 ) -> CropPlan:
     """Build and validate a complete CropPlan from shot ranges and shot-local observations."""
     target = select_output_raster(source_geometry, target_dar, output_grid)
+    for i, observation in enumerate(observations):
+        frame = require_non_negative_int(
+            observation.frame_index, field=f"observations[{i}].frame_index"
+        )
+        if frame >= source_geometry.frame_count:
+            raise PlanValidationError(f"Observation frame {frame} is outside source")
     shots: list[ShotPlan] = []
     for start_frame, end_frame_exclusive in shot_ranges:
         shot_obs = [

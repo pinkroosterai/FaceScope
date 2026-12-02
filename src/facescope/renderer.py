@@ -79,11 +79,15 @@ def _output_pixel_format(grid: GridSpec) -> str:
 def _sendcmd_script(plan: CropPlan, inspected: InspectedSource) -> str:
     lines: list[str] = []
     pts_times = inspected.frame_pts_times
-    for shot in plan.shots[1:]:
-        t_prev = pts_times[shot.start_frame - 1]
-        t_curr = pts_times[shot.start_frame]
-        t_mid = (t_prev + t_curr) / 2
-        lines.append(f"{float(t_mid):.6f} crop y {int(shot.crop.top)};\n")
+    previous: int | None = None
+    for shot in plan.shots:
+        tops = shot.applied_tops or (int(shot.crop.top),)
+        for frame, top in enumerate(tops, start=shot.start_frame):
+            if previous is not None and top != previous:
+                # Place the command strictly between adjacent MKV presentation times.
+                midpoint_us = round((pts_times[frame - 1] + pts_times[frame]) * 500_000)
+                lines.append(f"{midpoint_us}us crop y {top};\n")
+            previous = top
     return "".join(lines)
 
 
@@ -144,7 +148,7 @@ def replay_crop_plan(
             vf_parts = [f"settb={tb.numerator}/{tb.denominator}"]
             if commands:
                 vf_parts.append("sendcmd=f=commands.txt")
-            y0 = int(plan.shots[0].crop.top)
+            y0 = int(plan.crop_at_frame(0).top)
             crop_h = int(plan.shots[0].crop.height)
             vf_parts.append(f"crop={plan.source_geometry.stored_width}:{crop_h}:0:{y0}:exact=1")
             vf_parts.append(

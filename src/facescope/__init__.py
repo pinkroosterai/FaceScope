@@ -23,20 +23,27 @@ from facescope.diagnostics import (
     draw_debug_overlay,
     render_comparison_frame,
     render_comparison_video,
+    render_four_path_frame,
 )
 from facescope.errors import (
     AnalysisError,
     FaceScopeError,
     InspectionError,
+    InvalidCandidateError,
     PlanValidationError,
     PlanVersionError,
     RenderError,
+    SolverError,
     SourceMismatchError,
     VerificationError,
 )
 from facescope.evaluation import (
+    CropComparison,
+    PathComparison,
     PlanEvaluationReport,
+    ShotComparison,
     ShotEvaluation,
+    compare_crop_paths,
     evaluate_crop_plan,
 )
 from facescope.geometry import (
@@ -55,6 +62,7 @@ from facescope.inspection import (
     inspect_mkv_source,
     preflight_inspection_capabilities,
 )
+from facescope.motion import DEFAULT_MOTION_PROFILE, MotionProfile
 from facescope.pipeline import PlanningResult, plan_video
 from facescope.plan import (
     PLAN_SCHEMA_VERSION,
@@ -63,6 +71,7 @@ from facescope.plan import (
     CropPlan,
     CropReason,
     GridSpec,
+    PlanningPolicy,
     ProtectedRegionEvidence,
     ShotPlan,
     ShotStrategy,
@@ -99,6 +108,7 @@ from facescope.verification import (
 )
 
 __all__ = [
+    "DEFAULT_MOTION_PROFILE",
     "PLAN_SCHEMA_VERSION",
     "YUNET_MODEL_FILENAME",
     "YUNET_MODEL_PROVENANCE",
@@ -111,6 +121,7 @@ __all__ = [
     "ClippedObservation",
     "ColorInterpretation",
     "ContainerStreamInfo",
+    "CropComparison",
     "CropPlan",
     "CropReason",
     "CutDetector",
@@ -122,17 +133,23 @@ __all__ = [
     "ImportanceWeights",
     "InspectedSource",
     "InspectionError",
+    "InvalidCandidateError",
+    "MotionProfile",
+    "PathComparison",
     "PlanEvaluationReport",
     "PlanValidationError",
     "PlanVersionError",
+    "PlanningPolicy",
     "PlanningResult",
     "ProtectedRegionEvidence",
     "RawDetection",
     "RenderError",
     "ReplayResult",
+    "ShotComparison",
     "ShotEvaluation",
     "ShotPlan",
     "ShotStrategy",
+    "SolverError",
     "SourceGeometry",
     "SourceIdentity",
     "SourceMismatchError",
@@ -146,6 +163,7 @@ __all__ = [
     "analyze_video",
     "associate_shot_tracks",
     "centered_crop_top",
+    "compare_crop_paths",
     "compute_source_identity",
     "display_to_stored_x",
     "draw_debug_overlay",
@@ -167,6 +185,7 @@ __all__ = [
     "prepare_canvas",
     "render_comparison_frame",
     "render_comparison_video",
+    "render_four_path_frame",
     "replay_crop_plan",
     "retained_vertical_fraction",
     "score_shot_observations",

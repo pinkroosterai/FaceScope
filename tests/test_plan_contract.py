@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from typing import cast
@@ -17,6 +18,7 @@ from facescope import (
     CropReason,
     FaceScopeError,
     GridSpec,
+    PlanningPolicy,
     PlanValidationError,
     PlanVersionError,
     ProtectedRegionEvidence,
@@ -242,7 +244,7 @@ def test_equal_dar_requires_no_vertical_crop() -> None:
         grid=GridSpec(x_step=2, y_step=2),
     )
     valid = CropPlan(
-        schema_version=1,
+        schema_version=PLAN_SCHEMA_VERSION,
         source=_sample_source_identity(),
         stream=_sample_stream_identity(),
         source_geometry=geom,
@@ -260,7 +262,7 @@ def test_equal_dar_requires_no_vertical_crop() -> None:
     validate_crop_plan(valid)
 
     cropped = CropPlan(
-        schema_version=1,
+        schema_version=PLAN_SCHEMA_VERSION,
         source=_sample_source_identity(),
         stream=_sample_stream_identity(),
         source_geometry=geom,
@@ -279,7 +281,7 @@ def test_equal_dar_requires_no_vertical_crop() -> None:
         validate_crop_plan(cropped)
 
 
-@pytest.mark.parametrize("bad_version", [0, 2, -1, "1", True, 1.0, None])
+@pytest.mark.parametrize("bad_version", [0, 1, 3, -1, "2", True, 2.0, None])
 def test_unknown_or_malformed_version_rejected(bad_version: object) -> None:
     payload = plan_to_dict(_sample_anamorphic_plan())
     payload["schema_version"] = bad_version
@@ -414,7 +416,7 @@ def test_illegal_rectangles_rejected() -> None:
     assert isinstance(shots, list)
     shots[0]["crop"]["top"] = "100/1"
     shots[0]["crop"]["bottom"] = "200/1"
-    with pytest.raises(PlanValidationError, match="ideal height"):
+    with pytest.raises(PlanValidationError, match="DAR-selected height"):
         plan_from_dict(wrong_h)
 
 
@@ -441,3 +443,78 @@ def test_contradictory_evidence_and_malformed_json_rejected() -> None:
     assert "NaN" in bad_json
     with pytest.raises(FaceScopeError):
         load_plan_json(bad_json)
+
+
+def _sample_mixed_plan() -> CropPlan:
+    base = _sample_anamorphic_plan()
+    shot0, shot1, shot2 = base.shots
+    moving = replace(
+        shot2,
+        strategy=ShotStrategy.DYNAMIC,
+        reason=CropReason.MOTION_SELECTED,
+        applied_tops=(0, 0, 2, 4, 6, 6),
+    )
+    return replace(
+        base, shots=(shot0, shot1, moving), policy=PlanningPolicy.AUTO, profile_id="test-v1"
+    )
+
+
+def test_mixed_roundtrip_and_lookup(tmp_path: Path) -> None:
+    source = tmp_path / "source.mkv"
+    source.write_bytes(b"fixture")
+    plan = replace(_sample_mixed_plan(), source=compute_source_identity(source))
+    loaded = load_plan_json(dump_plan_json(plan))
+    assert loaded == plan
+    validate_plan_for_source(loaded, source)
+    expected_tops = [56] * 8 + [10] * 6 + [0, 0, 2, 4, 6, 6]
+    for frame, top in enumerate(expected_tops):
+        assert loaded.crop_at_frame(frame) == AppliedRect(
+            Fraction(0), Fraction(top), Fraction(7200, 11), Fraction(top + 368)
+        )
+    assert loaded.shots[2].crop == _sample_anamorphic_plan().shots[2].crop
+    assert loaded.target == _sample_anamorphic_plan().target
+    with pytest.raises(PlanValidationError):
+        loaded.crop_at_frame(20)
+    with pytest.raises(PlanValidationError):
+        loaded.crop_at_frame(-1)
+    source.write_bytes(b"changed")
+    with pytest.raises(SourceMismatchError):
+        validate_plan_for_source(loaded, source)
+
+
+@pytest.mark.parametrize(
+    "tops",
+    [
+        [],
+        [0] * 5,
+        [0] * 7,
+        [0] * 6,
+        [0, 0, 1, 2, 4, 4],
+        [0, 0, 114, 2, 4, 4],
+        [0, 0, True, 2, 4, 4],
+        [0, 0, 2.0, 2, 4, 4],
+    ],
+)
+def test_invalid_applied_path_rejected(tops: object) -> None:
+    payload = plan_to_dict(_sample_mixed_plan())
+    shots = payload["shots"]
+    assert isinstance(shots, list)
+    shots[2]["applied_tops"] = tops
+    with pytest.raises(PlanValidationError, match="applied_tops"):
+        plan_from_dict(payload)
+
+
+def test_missing_path_or_profile_and_static_path_rejected() -> None:
+    payload = plan_to_dict(_sample_mixed_plan())
+    shots = payload["shots"]
+    assert isinstance(shots, list)
+    shots[0]["applied_tops"] = []
+    with pytest.raises(PlanValidationError, match="omitted for a static shot"):
+        plan_from_dict(payload)
+    del shots[0]["applied_tops"]
+    del shots[2]["applied_tops"]
+    with pytest.raises(PlanValidationError, match="cover every shot frame"):
+        plan_from_dict(payload)
+    del payload["profile_id"]
+    with pytest.raises(PlanValidationError, match="profile_id"):
+        plan_from_dict(payload)

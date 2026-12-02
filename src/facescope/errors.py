@@ -17,6 +17,14 @@ class SourceMismatchError(PlanValidationError):
     """Raised when a crop plan does not match the target source bytes or video stream."""
 
 
+class SolverError(FaceScopeError):
+    """The motion backend could not complete its bounded search."""
+
+
+class InvalidCandidateError(PlanValidationError):
+    """An optimizer returned an invalid applied path for otherwise valid inputs."""
+
+
 class InspectionError(FaceScopeError):
     """Raised when source media inspection fails or violates the accepted profile."""
 

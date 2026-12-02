@@ -7,25 +7,37 @@ import json
 import socket
 import subprocess
 from collections.abc import Sequence
+from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+import facescope.renderer as renderer
 from facescope import (
     AdaptiveCutDetector,
+    CropPlan,
+    CropReason,
     EncodingConfig,
+    GridSpec,
+    InspectedSource,
+    PlanningPolicy,
     PlanValidationError,
     RawDetection,
+    ShotStrategy,
     SourceMismatchError,
     VerificationError,
     VerificationReport,
     dump_plan_json,
+    inspect_mkv_source,
     load_plan_json,
+    plan_static_shots,
     plan_video,
     preflight_replay_capabilities,
     replay_crop_plan,
+    verify_rendered_output,
 )
 
 
@@ -288,6 +300,119 @@ def test_anamorphic_raster_tie_replays_to_smaller_square_pixel_16_9(tmp_path: Pa
     assert (v["width"], v["height"]) == (640, 360)
     assert v["sample_aspect_ratio"] == "1:1"
     assert v["display_aspect_ratio"] == "16:9"
+
+
+@pytest.mark.parametrize("sar", [1, 2])
+def test_dynamic_replay_matches_independent_row_and_time_markers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sar: int,
+) -> None:
+    w, h = 160, 160 if sar == 1 else 240
+    expected_h = 90 * sar
+    expected_w = 160 * sar
+    moving_rows = (8, 8, 4, 0, 0, 0)
+    hold = 32
+    expected_rows = (*moving_rows, hold, hold, hold)
+    # Two-row stripes distinguish adjacent legal crop rows. Each frame has a different luma code.
+    source_rows = [
+        ((np.arange(h) // 2 + i) % 4 * 40 + 24 + i).astype(np.uint8)
+        for i in range(len(expected_rows))
+    ]
+    raw_input = tmp_path / "markers.yuv"
+    with raw_input.open("wb") as handle:
+        for rows in source_rows:
+            handle.write(np.repeat(rows[:, None], w, axis=1).tobytes())
+            handle.write(bytes([128]) * (w * h // 2))
+    source = tmp_path / "motion.mkv"
+    _run_ffmpeg(
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "yuv420p",
+        "-video_size",
+        f"{w}x{h}",
+        "-framerate",
+        "24000/1001",
+        "-i",
+        str(raw_input),
+        "-vf",
+        f"setsar={sar}",
+        "-c:v",
+        "ffv1",
+        "-output_ts_offset",
+        "1.5",
+        str(source),
+    )
+    inspected = inspect_mkv_source(source)
+    assert inspected.frame_pts_times[0] == Fraction(3, 2)
+    plan = plan_static_shots(
+        source=inspected.source_identity,
+        stream=inspected.stream_identity,
+        source_geometry=inspected.source_geometry,
+        target_dar=Fraction(16, 9),
+        output_grid=GridSpec(2, 2),
+        shot_ranges=((0, 6), (6, 9)),
+        observations=[],
+    )
+    starting, ending = plan.shots
+    assert starting.crop.top != moving_rows[0]
+    plan = replace(
+        plan,
+        policy=PlanningPolicy.AUTO,
+        profile_id="fixture-only",
+        shots=(
+            replace(
+                starting,
+                strategy=ShotStrategy.DYNAMIC,
+                reason=CropReason.MOTION_SELECTED,
+                applied_tops=moving_rows,
+            ),
+            replace(
+                ending,
+                crop=replace(ending.crop, top=Fraction(hold), bottom=Fraction(hold + expected_h)),
+            ),
+        ),
+    )
+    plan = load_plan_json(dump_plan_json(plan))
+    dest = tmp_path / "replay.mkv"
+    cfg = EncodingConfig(preset="ultrafast", lossless=True)
+    result = replay_crop_plan(plan, source, dest, encoding=cfg)
+    assert result.verification is not None and result.verification.passed
+    decoded = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(dest), "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"],
+        capture_output=True,
+        check=True,
+    ).stdout
+    plane = expected_w * expected_h
+    frame_size = plane * 3 // 2
+    assert len(decoded) == frame_size * len(expected_rows)
+    for i, top in enumerate(expected_rows):
+        expected = np.repeat(source_rows[i][top : top + expected_h, None], expected_w, axis=1)
+        assert decoded[i * frame_size : i * frame_size + plane] == expected.tobytes(), i
+
+    def with_tops(tops: tuple[int, ...]) -> CropPlan:
+        return replace(plan, shots=(replace(plan.shots[0], applied_tops=tops), plan.shots[1]))
+
+    shifted = with_tops((8, 8, 6, 0, 0, 0))
+    late = with_tops((8, 8, 8, 4, 0, 0))
+    for wrong_plan in (shifted, late):
+        wrong_report = verify_rendered_output(inspected, wrong_plan, dest)
+        assert [c.name for c in wrong_report.checks if not c.passed] == ["picture_markers"]
+
+    if sar == 1:
+        saved = dest.read_bytes()
+        original_schedule = renderer._sendcmd_script  # pyright: ignore[reportPrivateUsage]
+
+        def late_schedule(_plan: CropPlan, facts: InspectedSource) -> str:
+            return original_schedule(late, facts)
+
+        monkeypatch.setattr(renderer, "_sendcmd_script", late_schedule)
+        with pytest.raises(VerificationError, match="picture_markers"):
+            replay_crop_plan(plan, source, dest, encoding=cfg)
+        assert dest.read_bytes() == saved
+        assert not list(tmp_path.glob(".replay.mkv.*.tmp.mkv"))
+    print(f"SAR {sar}: all {len(expected_rows)} row markers match; both wrong paths rejected")
 
 
 def test_replay_preserves_existing_destination_on_mismatch_corruption_and_interruption(

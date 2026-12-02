@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from collections.abc import Sequence
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -16,18 +17,23 @@ from facescope import (
     EncodingConfig,
     FaceObservation,
     GridSpec,
+    ImportanceWeights,
+    PlanningPolicy,
     RawDetection,
     SourceGeometry,
     SourceIdentity,
     StreamIdentity,
+    compare_crop_paths,
     draw_debug_overlay,
     evaluate_crop_plan,
     plan_static_shots,
     plan_video,
     render_comparison_frame,
     render_comparison_video,
+    render_four_path_frame,
     replay_crop_plan,
 )
+from facescope.planner import select_applied_shot
 
 
 def _run_ffmpeg(*args: str) -> None:
@@ -117,6 +123,9 @@ def test_off_center_evaluation_retains_whole_face_where_center_clips(tmp_path: P
     render_comparison_video(planning.plan, source, cmp_out, preset="ultrafast")
     assert cmp_out.is_file()
     assert cmp_out.read_bytes() != clean_out.read_bytes()
+    four_out = tmp_path / "four.mkv"
+    render_comparison_video(planning.plan, source, four_out, four_paths=True)
+    assert four_out.is_file()
 
     sample_frame = np.zeros((240, 320, 3), dtype=np.uint8)
     overlay = draw_debug_overlay(sample_frame, frame_index=0, plan=planning.plan)
@@ -154,3 +163,84 @@ def test_infeasible_shot_evaluation_reports_clipping_and_zero_travel() -> None:
     assert report.max_within_shot_travel == Fraction(0, 1)
     assert report.analysis_seconds is None
     assert report.render_seconds is None
+
+
+def test_four_paths_share_frames_and_ignore_cut_travel_and_missing_faces() -> None:
+    geom = SourceGeometry(160, 160, Fraction(1), 7, GridSpec(2, 2))
+    times = tuple(Fraction(t) for t in (0, 1, 2, 3, 5, 6, 8))
+    plan = plan_static_shots(
+        source=SourceIdentity("sha256:" + ("c" * 64), 1024),
+        stream=StreamIdentity(0, "h264"),
+        source_geometry=geom,
+        target_dar=Fraction(16, 9),
+        output_grid=GridSpec(2, 2),
+        shot_ranges=[(0, 6), (6, 7)],
+        observations=[
+            FaceObservation(
+                i, 0, Fraction(0), Fraction(y), Fraction(30), Fraction(y + 20), Fraction(1)
+            )
+            for i, y in ((0, 0), (1, 0), (2, 0), (4, 140), (5, 140))
+        ],
+        weights=ImportanceWeights(Fraction(0), Fraction(0), Fraction(1)),
+    )
+    dynamic = select_applied_shot(
+        plan.shots[0],
+        (0, 0, 0, 0, 70, 70),
+        source_geometry=geom,
+        shot_timestamps=times[:6],
+        max_speed=Fraction(1),
+        max_acceleration=Fraction(1),
+    )
+    plan = replace(
+        plan, policy=PlanningPolicy.AUTO, profile_id="test", shots=(dynamic, plan.shots[1])
+    )
+    report = compare_crop_paths(
+        plan,
+        times,
+        source_duration_seconds=9,
+        analysis_seconds=3,
+        planning_seconds=1,
+        render_seconds=2,
+    )
+    first, after_cut = report.shots
+    center, static, tracker, selected = first.paths
+    assert first.reason == CropReason.MOTION_SELECTED
+    assert (center.retention, static.retention, tracker.retention, selected.retention) == (
+        0,
+        Fraction(3, 5),
+        Fraction(3, 5),
+        1,
+    )
+    assert selected.retention_delta_vs_static == Fraction(2, 5)
+    assert selected.clipped_delta_vs_static == -2
+    assert [c.frame_index for c in static.clipped] == [4, 5]
+    assert tracker.tops == (0, 0, 0, 0, 18, 30)
+    assert selected.motion.travel == 70
+    assert selected.motion.stationary_ratio == Fraction(4, 5)
+    assert selected.motion.peak_speed == Fraction(7, 18)
+    assert selected.motion.peak_acceleration == Fraction(7, 27)
+    assert after_cut.paths[3].motion.travel == 0
+    assert after_cut.paths[3].motion.stationary_ratio is None
+    assert after_cut.paths[3].retention is None
+    assert report.fallback_counts == {}
+    assert report.analysis_realtime_ratio == 1 / 3
+    assert report.planning_realtime_ratio == 1 / 9
+    assert report.render_realtime_ratio == 2 / 9
+
+    # Row-coded source: selected bottom-right samples rows 70..159, sober best-static stays at 0.
+    source = np.broadcast_to(np.arange(160, dtype=np.uint8)[:, None, None], (160, 160, 3)).copy()
+    panel = render_four_path_frame(source, frame_index=4, plan=plan)
+    assert panel.shape == (160, 284, 3)
+    assert int(panel[120, 200, 0]) - int(panel[40, 200, 0]) == 70
+
+    fallback = replace(
+        dynamic,
+        strategy=plan.shots[1].strategy,
+        reason=CropReason.SOLVER_FAILED,
+        applied_tops=(),
+        clipped_observations=static.clipped,
+    )
+    fallback_plan = replace(plan, shots=(fallback, plan.shots[1]))
+    fallback_report = compare_crop_paths(fallback_plan, times, source_duration_seconds=9)
+    assert fallback_report.fallback_counts == {CropReason.SOLVER_FAILED: 1}
+    assert fallback_report.fallback_rate == Fraction(1, 2)

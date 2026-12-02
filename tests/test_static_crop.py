@@ -12,6 +12,7 @@ from facescope import (
     GridSpec,
     ImportanceWeights,
     PlanValidationError,
+    ShotPlan,
     ShotStrategy,
     SourceGeometry,
     SourceIdentity,
@@ -23,6 +24,9 @@ from facescope import (
     select_crop_height,
     select_output_raster,
 )
+from facescope.errors import InvalidCandidateError
+from facescope.motion import measure_motion
+from facescope.planner import select_applied_shot
 
 _DUMMY_SOURCE = SourceIdentity(content_sha256="sha256:" + ("b" * 64), byte_size=2048)
 _DUMMY_STREAM = StreamIdentity(stream_index=0, codec_name="ffv1")
@@ -406,3 +410,146 @@ def test_legal_crop_tops_validation() -> None:
     assert list(legal_crop_tops(geom, 480)) == [0]
     with pytest.raises(PlanValidationError):
         legal_crop_tops(geom, 361)
+
+
+_MOTION_GEOM = SourceGeometry(16, 16, Fraction(1), 6, GridSpec(2, 2))
+_UPPER = [(0, 0), (1, 0), (2, 0)]
+
+
+def _motion_static(
+    observations: list[tuple[int, int]],
+    *,
+    extra_upper: tuple[Fraction, ...] = (),
+    end: int = 6,
+) -> ShotPlan:
+    # The upper track is [0,4); all other tracks are [12,16). Crop height is eight.
+    observations_and_weights = [(f, track, Fraction(1)) for f, track in observations]
+    observations_and_weights += [(3 + i % 2, 0, c) for i, c in enumerate(extra_upper)]
+    faces = [
+        FaceObservation(
+            f,
+            track,
+            Fraction(0),
+            Fraction(12 if track else 0),
+            Fraction(4),
+            Fraction(16 if track else 4),
+            confidence,
+        )
+        for f, track, confidence in observations_and_weights
+    ]
+    return plan_static_shot(
+        start_frame=0,
+        end_frame_exclusive=end,
+        source_geometry=_MOTION_GEOM,
+        target=select_output_raster(_MOTION_GEOM, Fraction(2), GridSpec(2, 2)),
+        observations=faces,
+        weights=ImportanceWeights(Fraction(0), Fraction(0), Fraction(1)),
+    )
+
+
+def _select(
+    static: ShotPlan,
+    tops: tuple[int, ...],
+    *,
+    speed: Fraction = Fraction(2),
+    acceleration: Fraction = Fraction(2),
+) -> ShotPlan:
+    return select_applied_shot(
+        static,
+        tops,
+        source_geometry=_MOTION_GEOM,
+        shot_timestamps=tuple(Fraction(7 + i) for i in range(static.end_frame_exclusive)),
+        max_speed=speed,
+        max_acceleration=acceleration,
+    )
+
+
+@pytest.mark.parametrize(
+    ("observations", "extra_upper", "tops", "gain", "clips", "moves"),
+    [
+        ([(3, 1), (4, 1)], (), (0, 0, 0, 8, 8, 8), Fraction(2, 5), 0, True),
+        ([(3, 1), (4, 1)], (Fraction(1),) * 2, (0, 0, 0, 8, 8, 8), Fraction(0), 2, False),
+        ([(3, 1)], (), (0, 0, 0, 8, 8, 8), Fraction(1, 4), 0, False),
+        ([(3, 1), (5, 1)], (), (0, 0, 0, 8, 8, 8), Fraction(2, 5), 0, False),
+        ([(3, 1), (4, 2)], (), (0, 0, 0, 8, 8, 8), Fraction(2, 5), 0, False),
+        ([(3, 1), (4, 1)], (), (0, 0, 0, 8, 6, 8), Fraction(3, 10), 1, False),
+        ([(3, 1), (4, 1)], (), (0, 0, 0, 6, 6, 6), Fraction(1, 5), 2, False),
+        ([(3, 1), (4, 1)], (Fraction(1, 3),) * 3, (0, 0, 0, 8, 8, 8), Fraction(1, 6), 3, False),
+        ([(3, 1), (4, 1), (4, 2)], (), (0, 0, 0, 8, 8, 8), Fraction(1, 2), 0, True),
+    ],
+)
+def test_applied_selection_against_hand_scored_oracle(
+    observations: list[tuple[int, int]],
+    extra_upper: tuple[Fraction, ...],
+    tops: tuple[int, ...],
+    gain: Fraction,
+    clips: int,
+    moves: bool,
+) -> None:
+    static = _motion_static(_UPPER + observations, extra_upper=extra_upper)
+    assert static.crop.top == 0
+    assert len(static.clipped_observations) == len(observations)
+    # Independent row counting: integer observation/crop edges and unit-height rows.
+    retained = [
+        Fraction(
+            sum(
+                tops[reg.frame_index] <= row < tops[reg.frame_index] + 8
+                for row in range(int(reg.top), int(reg.bottom))
+            ),
+            4,
+        )
+        for reg in static.protected_regions
+    ]
+    assert (
+        sum(
+            r.weight * (value - (r.track_id == 0))
+            for r, value in zip(static.protected_regions, retained, strict=True)
+        )
+        == gain
+    )
+    assert sum(value != 1 for value in retained) == clips
+    result = _select(static, tops)
+    assert result.crop == static.crop
+    assert result.protected_regions == static.protected_regions
+    assert result.reason == (CropReason.MOTION_SELECTED if moves else CropReason.INSUFFICIENT_GAIN)
+    assert result.applied_tops == (tops if moves else ())
+    assert len(result.clipped_observations) == (clips if moves else len(observations))
+
+
+def test_static_short_circuits_do_not_need_a_candidate() -> None:
+    for static in (
+        _motion_static([]),
+        _motion_static(_UPPER),
+        _motion_static([(0, 0), (0, 1)], end=1),
+    ):
+        assert _select(static, ()) is static
+
+
+def test_aligned_path_limit_failure_is_distinct_from_non_gain() -> None:
+    static = _motion_static([*_UPPER, (3, 1), (4, 1)])
+    times = tuple(Fraction(i) for i in range(6))
+    continuous = measure_motion((0, 0, 1, 2, 2, 2), times, 8)
+    assert continuous.peak_speed == continuous.peak_acceleration == Fraction(1, 8)
+    aligned = (0, 0, 0, 2, 2, 2)
+    with pytest.raises(InvalidCandidateError, match="speed limit"):
+        _select(static, aligned, speed=Fraction(1, 8))
+    with pytest.raises(InvalidCandidateError, match="acceleration limit"):
+        _select(static, aligned, acceleration=Fraction(1, 8))
+    with pytest.raises(InvalidCandidateError, match="off-grid"):
+        _select(static, (0, 0, 1, 2, 2, 2))
+    with pytest.raises(InvalidCandidateError, match="cover every"):
+        _select(static, aligned[:-1])
+    assert _select(static, aligned).reason == CropReason.INSUFFICIENT_GAIN
+
+
+def test_motion_uses_interval_midpoints_and_counts_stops() -> None:
+    metrics = measure_motion((0, 0, 2, 6, 6), tuple(map(Fraction, (7, 8, 9, 11, 12))), 8)
+    assert metrics.travel == 6
+    assert metrics.stationary_ratio == Fraction(1, 2)
+    assert metrics.peak_speed == Fraction(1, 4)
+    assert metrics.peak_acceleration == Fraction(1, 4)
+    assert metrics.peak_jerk == Fraction(1, 5)
+    single = measure_motion((0,), (Fraction(7),), 8)
+    assert single.travel == 0
+    assert single.stationary_ratio is single.peak_speed is single.peak_acceleration is None
+    assert single.peak_jerk is None

@@ -5,10 +5,13 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from fractions import Fraction
+from typing import TYPE_CHECKING
 
 from facescope.errors import PlanValidationError
-from facescope.plan import GridSpec, SourceGeometry, TargetSpec
 from facescope.rationals import encode_rational, require_positive_rational
+
+if TYPE_CHECKING:
+    from facescope.plan import GridSpec, SourceGeometry, TargetSpec
 
 
 def display_to_stored_x(x_display: Fraction, sar: Fraction) -> Fraction:
@@ -29,6 +32,8 @@ def select_output_raster(
     output_grid: GridSpec,
 ) -> TargetSpec:
     """Choose the legal exact-DAR output raster nearest source display width (smaller on ties)."""
+    from facescope.plan import TargetSpec
+
     dar = require_positive_rational(target_dar, field="target_dar")
     if output_grid.x_step <= 0 or output_grid.y_step <= 0:
         raise PlanValidationError("output_grid steps must be > 0")

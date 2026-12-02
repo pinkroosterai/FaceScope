@@ -7,19 +7,30 @@ import subprocess
 from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
+from typing import cast
 
 import cv2
 import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+import facescope.pipeline as pipeline
 from facescope import (
     YUNET_MODEL_FILENAME,
     AdaptiveCutDetector,
     AnalysisError,
     CropReason,
+    FaceObservation,
     GridSpec,
+    InspectedSource,
+    InspectionError,
+    InvalidCandidateError,
+    MotionProfile,
+    PlanningPolicy,
+    PlanValidationError,
     RawDetection,
+    ShotPlan,
+    SolverError,
     SourceGeometry,
     TrackingConfig,
     invert_canvas_box,
@@ -82,6 +93,152 @@ class _EmptyDetector:
 
     def detect(self, canvas_bgr: NDArray[np.uint8]) -> Sequence[RawDetection]:
         return []
+
+
+_TRIAL_PROFILE = MotionProfile(
+    "stand-up-trial-v1",
+    Fraction(1),
+    Fraction(5),
+    Fraction(1, 100),
+    Fraction(1, 1000),
+    Fraction(1, 10000),
+)
+
+
+@pytest.fixture
+def stand_up(tmp_path: Path) -> tuple[Path, list[FaceObservation]]:
+    path = tmp_path / "stand-up.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=s=160x160:r=10",
+        "-frames:v",
+        "35",
+        "-c:v",
+        "ffv1",
+        str(path),
+    )
+    # The first track rises by 100 rows and holds. The second shot consists of a stationary face.
+    observations = [
+        FaceObservation(
+            i, 0, Fraction(60), Fraction(y), Fraction(90), Fraction(y + 24), Fraction(1)
+        )
+        for i in range(35)
+        if i not in (12, 13)
+        for y in [112 - 5 * min(max(i - 4, 0), 20) if i < 30 else 80]
+    ]
+    return path, observations
+
+
+def test_automatic_solver_stand_up_and_stationary_control(
+    stand_up: tuple[Path, list[FaceObservation]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path, observations = stand_up
+    analysis_calls = 0
+
+    def analyze(
+        inspected: InspectedSource,
+        **_kwargs: object,
+    ) -> tuple[tuple[tuple[int, int], ...], list[FaceObservation]]:
+        nonlocal analysis_calls
+        analysis_calls += 1
+        assert inspected.path == path
+        return ((0, 30), (30, 35)), observations
+
+    monkeypatch.setattr(pipeline, "analyze_video", analyze)
+    static = plan_video(path).plan
+    first = plan_video(path, policy=PlanningPolicy.AUTO, motion_profile=_TRIAL_PROFILE, strict=True)
+    second = plan_video(
+        path, policy=PlanningPolicy.AUTO, motion_profile=_TRIAL_PROFILE, strict=True
+    )
+    assert analysis_calls == 3  # One analysis for each invocation, not one per strategy or shot.
+    assert first.plan == second.plan
+    assert first.analysis_seconds >= 0 and first.planning_seconds > 0
+    assert first.plan.profile_id == _TRIAL_PROFILE.profile_id
+    moving, stationary = first.plan.shots
+    assert moving.crop == static.shots[0].crop
+    assert moving.reason == CropReason.MOTION_SELECTED
+    assert len(moving.applied_tops) == 30
+    assert len(set(moving.applied_tops)) > 1
+    assert not moving.clipped_observations
+    assert stationary == static.shots[1]
+    print(
+        f"stand-up: static top={moving.crop.top}, static clips="
+        f"{len(static.shots[0].clipped_observations)}, moving tops={moving.applied_tops}"
+    )
+
+
+def test_auto_fallbacks_and_invalid_inputs(
+    stand_up: tuple[Path, list[FaceObservation]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path, observations = stand_up
+
+    def analyze(
+        *_args: object, **_kwargs: object
+    ) -> tuple[tuple[tuple[int, int], ...], list[FaceObservation]]:
+        return ((0, 30), (30, 35)), observations
+
+    monkeypatch.setattr(pipeline, "analyze_video", analyze)
+    candidate: tuple[int, ...] | None = None
+
+    def solve(*_args: object) -> tuple[int, ...]:
+        if candidate is None:
+            raise SolverError("no optimizer available")
+        return candidate
+
+    monkeypatch.setattr(pipeline, "solve_shot_candidate", solve)
+    static = plan_video(path).plan.shots[0]
+
+    def automatic(*, strict: bool = False) -> ShotPlan:
+        return plan_video(
+            path, policy=PlanningPolicy.AUTO, motion_profile=_TRIAL_PROFILE, strict=strict
+        ).plan.shots[0]
+
+    fallback = automatic()
+    assert fallback.reason == CropReason.SOLVER_FAILED
+    assert (
+        fallback.crop == static.crop
+        and fallback.clipped_observations == static.clipped_observations
+    )
+    with pytest.raises(SolverError, match="no optimizer"):
+        automatic(strict=True)
+
+    candidate = (1,) * 30
+    assert automatic().reason == CropReason.INVALID_CANDIDATE
+    with pytest.raises(InvalidCandidateError, match="off-grid"):
+        automatic(strict=True)
+
+    candidate = (int(static.crop.top),) * 30
+    assert automatic(strict=True).reason == CropReason.INSUFFICIENT_GAIN
+    default_plan = plan_video(path, policy=PlanningPolicy.AUTO, strict=True).plan
+    assert default_plan.profile_id == "grid-7s-v1"
+    for strict in (False, True):
+        with pytest.raises(PlanValidationError, match="MotionProfile"):
+            plan_video(
+                path,
+                policy=PlanningPolicy.AUTO,
+                motion_profile=cast(MotionProfile, "bad"),
+                strict=strict,
+            )
+        with pytest.raises(PlanValidationError, match="policy"):
+            plan_video(path, policy=cast(PlanningPolicy, "auto"), strict=strict)
+        with pytest.raises(InspectionError):
+            plan_video(
+                path.with_name("missing.mkv"),
+                policy=PlanningPolicy.AUTO,
+                motion_profile=_TRIAL_PROFILE,
+                strict=strict,
+            )
+
+    observations[0] = FaceObservation(
+        100, 0, Fraction(0), Fraction(0), Fraction(4), Fraction(4), Fraction(1)
+    )
+    for strict in (False, True):
+        with pytest.raises(PlanValidationError):
+            automatic(strict=strict)
 
 
 def test_analysis_coordinate_inversion_handles_anamorphic_resize_and_letterbox() -> None:

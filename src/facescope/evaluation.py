@@ -1,13 +1,25 @@
-"""Evaluation metrics comparing FaceScope static plans against center-crop baselines."""
+"""Retention and motion comparisons on the same protected face evidence."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import pairwise
+from math import isfinite
 
 from facescope.errors import PlanValidationError
-from facescope.geometry import centered_crop_top, select_crop_height
-from facescope.plan import CropPlan, CropReason, validate_crop_plan
+from facescope.geometry import centered_crop_top, legal_crop_tops, select_crop_height
+from facescope.motion import MotionMetrics, measure_motion
+from facescope.plan import (
+    ClippedObservation,
+    CropPlan,
+    CropReason,
+    ProtectedRegionEvidence,
+    ShotPlan,
+    ShotStrategy,
+    validate_crop_plan,
+)
 from facescope.planner import retained_vertical_fraction
 
 
@@ -75,7 +87,7 @@ def evaluate_crop_plan(
     total_center_clipped = 0
 
     for idx, shot in enumerate(plan.shots):
-        applied_top = int(shot.crop.top)
+        applied_top = int(shot.crop_at_frame(shot.start_frame).top)
         applied_h = int(shot.crop.height)
         regions = shot.protected_regions
         obs_count = len(regions)
@@ -92,7 +104,8 @@ def evaluate_crop_plan(
             shot_clipped = 0
             shot_center_clipped = 0
             for reg in regions:
-                ret_a = retained_vertical_fraction(reg.top, reg.bottom, applied_top, applied_h)
+                top = int(shot.crop_at_frame(reg.frame_index).top)
+                ret_a = retained_vertical_fraction(reg.top, reg.bottom, top, applied_h)
                 ret_c = retained_vertical_fraction(reg.top, reg.bottom, center_top, crop_height)
                 applied_num += reg.weight * ret_a
                 center_num += reg.weight * ret_c
@@ -123,7 +136,9 @@ def evaluate_crop_plan(
                 center_weighted_retained_fraction=shot_center_ret,
                 clipped_count=shot_clipped,
                 center_clipped_count=shot_center_clipped,
-                within_shot_travel=Fraction(0, 1),
+                within_shot_travel=Fraction(
+                    sum(abs(b - a) for a, b in pairwise(shot.applied_tops))
+                ),
             )
         )
 
@@ -144,6 +159,167 @@ def evaluate_crop_plan(
         center_weighted_retained_fraction=overall_center,
         clipped_observation_count=total_clipped,
         center_clipped_observation_count=total_center_clipped,
-        max_within_shot_travel=Fraction(0, 1),
+        max_within_shot_travel=max(shot.within_shot_travel for shot in shot_evals),
         shots=tuple(shot_evals),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PathComparison:
+    """One aligned path scored on a shot; missing evidence has no retention value."""
+
+    label: str
+    tops: tuple[int, ...]
+    retention: Fraction | None
+    retention_delta_vs_static: Fraction | None
+    clipped: tuple[ClippedObservation, ...]
+    clipped_delta_vs_static: int
+    motion: MotionMetrics
+
+
+@dataclass(frozen=True, slots=True)
+class ShotComparison:
+    """Four controls and outputs for one half-open shot range."""
+
+    start_frame: int
+    end_frame_exclusive: int
+    strategy: ShotStrategy
+    reason: CropReason
+    protected_regions: tuple[ProtectedRegionEvidence, ...]
+    paths: tuple[PathComparison, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CropComparison:
+    """Shot-local comparisons, fallback reasons and wall time per second of source."""
+
+    shots: tuple[ShotComparison, ...]
+    fallback_counts: dict[CropReason, int]
+    fallback_rate: Fraction
+    source_duration_seconds: float
+    analysis_seconds: float | None
+    planning_seconds: float | None
+    render_seconds: float | None
+    analysis_realtime_ratio: float | None
+    planning_realtime_ratio: float | None
+    render_realtime_ratio: float | None
+
+
+COMPARISON_LABELS = ("Center", "Best static", "Smoothed tracking", "Selected")
+
+
+def comparison_paths(plan: CropPlan, shot: ShotPlan) -> tuple[tuple[int, ...], ...]:
+    """Build the four paths; smoothing is evaluation-only, and resets at every cut."""
+    count = shot.end_frame_exclusive - shot.start_frame
+    height, static = int(shot.crop.height), int(shot.crop.top)
+    center = centered_crop_top(plan.source_geometry, height)
+    legal = legal_crop_tops(plan.source_geometry, height)
+    targets: dict[int, tuple[Fraction, Fraction]] = {}
+    for box in shot.protected_regions:
+        total, weight = targets.get(box.frame_index, (Fraction(0), Fraction(0)))
+        targets[box.frame_index] = (
+            total + box.weight * (box.top + box.bottom - height) / 2,
+            weight + box.weight,
+        )
+    position = Fraction(static)
+    tracked: list[int] = []
+    for frame in range(shot.start_frame, shot.end_frame_exclusive):
+        if frame in targets:
+            weighted, weight = targets[frame]
+            target = min(Fraction(legal[-1]), max(Fraction(legal[0]), weighted / weight))
+            position = (3 * position + target) / 4
+        tracked.append(round(position / legal.step) * legal.step)
+    return (
+        (center,) * count,
+        (static,) * count,
+        tuple(tracked),
+        shot.applied_tops or (static,) * count,
+    )
+
+
+def _score_path(
+    shot: ShotPlan, tops: tuple[int, ...]
+) -> tuple[Fraction | None, tuple[ClippedObservation, ...]]:
+    weight_sum = retained_sum = Fraction(0)
+    clips: list[ClippedObservation] = []
+    for box in shot.protected_regions:
+        retained = retained_vertical_fraction(
+            box.top, box.bottom, tops[box.frame_index - shot.start_frame], int(shot.crop.height)
+        )
+        weight_sum += box.weight
+        retained_sum += box.weight * retained
+        if retained < 1:
+            clips.append(ClippedObservation(box.frame_index, box.track_id, retained, box.weight))
+    return retained_sum / weight_sum if weight_sum else None, tuple(clips)
+
+
+def compare_crop_paths(
+    plan: CropPlan,
+    timestamps: Sequence[Fraction],
+    *,
+    source_duration_seconds: float,
+    analysis_seconds: float | None = None,
+    planning_seconds: float | None = None,
+    render_seconds: float | None = None,
+) -> CropComparison:
+    """Compare center, exact static, smoothed tracking and selected output across shots."""
+    validate_crop_plan(plan)
+    if len(timestamps) != plan.source_geometry.frame_count or any(
+        b <= a for a, b in pairwise(timestamps)
+    ):
+        raise PlanValidationError("Comparison requires increasing timestamps for every frame")
+    if (
+        not isfinite(source_duration_seconds)
+        or source_duration_seconds <= 0
+        or any(
+            t is not None and (not isfinite(t) or t < 0)
+            for t in (analysis_seconds, planning_seconds, render_seconds)
+        )
+    ):
+        raise PlanValidationError("Comparison requires positive duration and nonnegative timings")
+    shots: list[ShotComparison] = []
+    fallbacks: dict[CropReason, int] = {}
+    for shot in plan.shots:
+        start, end = shot.start_frame, shot.end_frame_exclusive
+        paths = comparison_paths(plan, shot)
+        scored = tuple(_score_path(shot, tops) for tops in paths)
+        reference, static_clips = scored[1]
+        variants = tuple(
+            PathComparison(
+                label,
+                tops,
+                retention,
+                retention - reference if retention is not None and reference is not None else None,
+                clips,
+                len(clips) - len(static_clips),
+                measure_motion(tops, timestamps[start:end], int(shot.crop.height)),
+            )
+            for label, tops, (retention, clips) in zip(
+                COMPARISON_LABELS, paths, scored, strict=True
+            )
+        )
+        shots.append(
+            ShotComparison(start, end, shot.strategy, shot.reason, shot.protected_regions, variants)
+        )
+        if shot.reason in (
+            CropReason.INSUFFICIENT_GAIN,
+            CropReason.SOLVER_FAILED,
+            CropReason.INVALID_CANDIDATE,
+        ):
+            fallbacks[shot.reason] = fallbacks.get(shot.reason, 0) + 1
+    ratios = tuple(
+        t / source_duration_seconds if t is not None else None
+        for t in (analysis_seconds, planning_seconds, render_seconds)
+    )
+    return CropComparison(
+        tuple(shots),
+        fallbacks,
+        Fraction(sum(fallbacks.values()), len(shots)),
+        source_duration_seconds,
+        analysis_seconds,
+        planning_seconds,
+        render_seconds,
+        ratios[0],
+        ratios[1],
+        ratios[2],
     )

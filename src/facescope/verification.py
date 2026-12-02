@@ -27,7 +27,7 @@ from facescope.inspection import (
     _parse_stream_inventory,  # pyright: ignore[reportPrivateUsage]
     _run_ffprobe,  # pyright: ignore[reportPrivateUsage]
 )
-from facescope.plan import CropPlan, GridSpec, ShotPlan
+from facescope.plan import CropPlan, GridSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,13 +60,6 @@ def expected_output_pix_fmt(grid: GridSpec) -> str:
     if grid == GridSpec(x_step=1, y_step=1):
         return "yuv444p"
     raise VerificationError(f"Unsupported output raster chroma grid {grid}")
-
-
-def _shot_for_frame(shots: Sequence[ShotPlan], frame_index: int) -> ShotPlan:
-    for shot in shots:
-        if shot.start_frame <= frame_index < shot.end_frame_exclusive:
-            return shot
-    raise VerificationError(f"Frame index {frame_index} not covered by any shot in plan")
 
 
 def _stream_hashes(ffmpeg_bin: str, media_path: Path, stream_indices: Sequence[int]) -> list[str]:
@@ -440,9 +433,9 @@ def verify_rendered_output(
         worst_err = 0.0
         worst_frame = -1
         for idx, (src_luma, out_luma) in enumerate(zip(src_frames, out_frames, strict=True)):
-            shot = _shot_for_frame(plan.shots, idx)
-            top = int(shot.crop.top)
-            bottom = int(shot.crop.bottom)
+            crop = plan.crop_at_frame(idx)
+            top = int(crop.top)
+            bottom = int(crop.bottom)
             cropped = src_luma[top:bottom, :]
             expected = cv2.resize(
                 cropped,

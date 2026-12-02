@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
+from typing import cast
 
 from facescope.analysis import (
     YUNET_MODEL_SHA256,
@@ -14,18 +15,70 @@ from facescope.analysis import (
     TrackingConfig,
     analyze_video,
 )
+from facescope.errors import InvalidCandidateError, PlanValidationError, SolverError
 from facescope.inspection import InspectedSource, inspect_mkv_source
-from facescope.plan import CropPlan, GridSpec
-from facescope.planner import ImportanceWeights, plan_static_shots
+from facescope.motion import DEFAULT_MOTION_PROFILE, MotionProfile
+from facescope.plan import (
+    CropPlan,
+    CropReason,
+    GridSpec,
+    PlanningPolicy,
+    ShotPlan,
+    validate_crop_plan,
+)
+from facescope.planner import (
+    ImportanceWeights,
+    can_consider_motion,
+    plan_static_shots,
+    select_applied_shot,
+)
+from facescope.solver import solve_shot_candidate
 
 
 @dataclass(frozen=True, slots=True)
 class PlanningResult:
-    """Result of end-to-end static planning for one MKV source."""
+    """Result of end-to-end planning for one MKV source."""
 
     plan: CropPlan
     inspected: InspectedSource
     analysis_seconds: float
+    planning_seconds: float
+
+
+def _apply_motion(
+    static: CropPlan, inspected: InspectedSource, profile: MotionProfile, *, strict: bool
+) -> CropPlan:
+    shots: list[ShotPlan] = []
+    for shot in static.shots:
+        if not can_consider_motion(shot):
+            shots.append(shot)
+            continue
+        timestamps = inspected.frame_pts_times[shot.start_frame : shot.end_frame_exclusive]
+        try:
+            candidate = solve_shot_candidate(shot, static.source_geometry, timestamps, profile)
+            applied = select_applied_shot(
+                shot,
+                candidate,
+                source_geometry=static.source_geometry,
+                shot_timestamps=timestamps,
+                max_speed=profile.max_speed,
+                max_acceleration=profile.max_acceleration,
+            )
+        except (SolverError, InvalidCandidateError) as exc:
+            if strict:
+                raise
+            reason = (
+                CropReason.SOLVER_FAILED
+                if isinstance(exc, SolverError)
+                else CropReason.INVALID_CANDIDATE
+            )
+            applied = replace(shot, reason=reason)
+        shots.append(applied)
+    plan = replace(
+        static, shots=tuple(shots), policy=PlanningPolicy.AUTO, profile_id=profile.profile_id
+    )
+    validate_crop_plan(plan)
+    return plan
 
 
 def plan_video(
@@ -40,8 +93,22 @@ def plan_video(
     tracking_config: TrackingConfig | None = None,
     importance_weights: ImportanceWeights | None = None,
     expected_model_sha256: str | None = YUNET_MODEL_SHA256,
+    policy: PlanningPolicy = PlanningPolicy.STATIC_ONLY,
+    motion_profile: MotionProfile | None = None,
+    strict: bool = False,
 ) -> PlanningResult:
-    """Inspect source media, detect cuts/faces on CPU, and return a validated CropPlan."""
+    """Analyze media once and plan. Strict mode raises on optimization failures only."""
+    if not isinstance(cast(object, policy), PlanningPolicy):
+        raise PlanValidationError("policy must be a PlanningPolicy")
+    if policy == PlanningPolicy.AUTO:
+        if motion_profile is None:
+            motion_profile = DEFAULT_MOTION_PROFILE
+        elif not isinstance(cast(object, motion_profile), MotionProfile):
+            raise PlanValidationError("motion_profile must be a MotionProfile")
+    elif motion_profile is not None:
+        raise PlanValidationError("motion_profile must be omitted for static-only planning")
+    if not isinstance(cast(object, strict), bool):
+        raise PlanValidationError("strict must be a bool")
     resolved_grid = GridSpec(x_step=2, y_step=2) if output_grid is None else output_grid
     inspected = inspect_mkv_source(source_path)
 
@@ -57,6 +124,7 @@ def plan_video(
     )
     analysis_seconds = time.perf_counter() - started
 
+    started = time.perf_counter()
     plan = plan_static_shots(
         source=inspected.source_identity,
         stream=inspected.stream_identity,
@@ -67,4 +135,11 @@ def plan_video(
         observations=observations,
         weights=importance_weights,
     )
-    return PlanningResult(plan=plan, inspected=inspected, analysis_seconds=analysis_seconds)
+    if motion_profile is not None:
+        plan = _apply_motion(plan, inspected, motion_profile, strict=strict)
+    return PlanningResult(
+        plan=plan,
+        inspected=inspected,
+        analysis_seconds=analysis_seconds,
+        planning_seconds=time.perf_counter() - started,
+    )

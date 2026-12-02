@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+from bisect import bisect_right
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Final, NoReturn, cast
 
 from facescope.errors import PlanValidationError, PlanVersionError, SourceMismatchError
+from facescope.geometry import legal_crop_tops, select_crop_height
 from facescope.rationals import (
     encode_rational,
     parse_rational,
@@ -24,7 +26,7 @@ from facescope.rationals import (
     require_strict_int,
 )
 
-PLAN_SCHEMA_VERSION: Final[int] = 1
+PLAN_SCHEMA_VERSION: Final[int] = 2
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -32,14 +34,26 @@ class ShotStrategy(StrEnum):
     """Reframing strategy recorded per shot."""
 
     STATIC = "static"
+    DYNAMIC = "dynamic"
+
+
+class PlanningPolicy(StrEnum):
+    """Caller policy recorded for the complete plan."""
+
+    STATIC_ONLY = "static_only"
+    AUTO = "auto"
 
 
 class CropReason(StrEnum):
-    """Explainable decision category for a shot's chosen static crop."""
+    """Explainable decision category for a shot's applied crop."""
 
     CENTERED_NO_FACES = "centered_no_faces"
     ALL_FACES_RETAINED = "all_faces_retained"
     INFEASIBLE_BEST_RETENTION = "infeasible_best_retention"
+    MOTION_SELECTED = "motion_selected"
+    INSUFFICIENT_GAIN = "insufficient_gain"
+    SOLVER_FAILED = "solver_failed"
+    INVALID_CANDIDATE = "invalid_candidate"
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,7 +163,7 @@ class ClippedObservation:
 
 @dataclass(frozen=True, slots=True)
 class ShotPlan:
-    """Static framing decision for one nonempty half-open presentation frame range."""
+    """Shot decision; crop is the Phase 1 static reference on protected_regions."""
 
     start_frame: int
     end_frame_exclusive: int
@@ -158,6 +172,17 @@ class ShotPlan:
     reason: CropReason
     protected_regions: tuple[ProtectedRegionEvidence, ...] = ()
     clipped_observations: tuple[ClippedObservation, ...] = ()
+    applied_tops: tuple[int, ...] = ()
+
+    def crop_at_frame(self, frame_index: int) -> AppliedRect:
+        """Return the applied rectangle at a presentation frame in this validated shot."""
+        index = require_non_negative_int(frame_index, field="frame_index")
+        if not self.start_frame <= index < self.end_frame_exclusive:
+            raise PlanValidationError(f"frame_index {index} outside shot range")
+        if not self.applied_tops:
+            return self.crop
+        top = Fraction(self.applied_tops[index - self.start_frame])
+        return AppliedRect(self.crop.left, top, self.crop.right, top + self.crop.height)
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +195,19 @@ class CropPlan:
     source_geometry: SourceGeometry
     target: TargetSpec
     shots: tuple[ShotPlan, ...]
+    policy: PlanningPolicy = PlanningPolicy.STATIC_ONLY
+    profile_id: str | None = None
+
+    def shot_at_frame(self, frame_index: int) -> ShotPlan:
+        """Find the shot containing a presentation frame in this validated plan."""
+        index = require_non_negative_int(frame_index, field="frame_index")
+        if index >= self.source_geometry.frame_count:
+            raise PlanValidationError(f"frame_index {index} outside plan range")
+        return self.shots[bisect_right(self.shots, index, key=lambda shot: shot.start_frame) - 1]
+
+    def crop_at_frame(self, frame_index: int) -> AppliedRect:
+        """Return the applied rectangle at a presentation frame in this validated plan."""
+        return self.shot_at_frame(frame_index).crop_at_frame(frame_index)
 
 
 def compute_source_identity(source_path: str | os.PathLike[str]) -> SourceIdentity:
@@ -258,7 +296,7 @@ def _validate_applied_rect(
     rect: AppliedRect,
     *,
     source_geom: SourceGeometry,
-    target: TargetSpec,
+    crop_height: int,
     prefix: str,
 ) -> None:
     left = parse_rational(rect.left, field=f"{prefix}.left")
@@ -302,25 +340,10 @@ def _validate_applied_rect(
             f"{prefix} vertical edges [{top_row}, {bottom_row}) are not aligned to y_step={y_step}"
         )
 
-    crop_height = bottom_row - top_row
-    if target.dar == source_geom.dar:
-        if top_row != 0 or bottom_row != source_geom.stored_height:
-            raise PlanValidationError(
-                f"{prefix} must keep full frame [0, {source_geom.stored_height}) when "
-                "target DAR equals source DAR"
-            )
-    else:
-        ideal_height = source_geom.display_width / target.dar
-        if ideal_height >= y_step:
-            if abs(Fraction(crop_height, 1) - ideal_height) >= y_step:
-                raise PlanValidationError(
-                    f"{prefix} height {crop_height} is not near ideal height "
-                    f"{encode_rational(ideal_height)} under y_step={y_step}"
-                )
-        elif crop_height != y_step:
-            raise PlanValidationError(
-                f"{prefix} height {crop_height} must equal minimum grid step {y_step}"
-            )
+    if bottom_row - top_row != crop_height:
+        raise PlanValidationError(
+            f"{prefix} height must equal the DAR-selected height {crop_height}"
+        )
 
 
 def _validate_shot(
@@ -329,7 +352,8 @@ def _validate_shot(
     index: int,
     expected_start: int,
     source_geom: SourceGeometry,
-    target: TargetSpec,
+    crop_height: int,
+    policy: PlanningPolicy,
 ) -> int:
     prefix = f"shots[{index}]"
     start = require_non_negative_int(shot.start_frame, field=f"{prefix}.start_frame")
@@ -346,8 +370,8 @@ def _validate_shot(
         raise PlanValidationError(
             f"{prefix}.end_frame_exclusive ({end}) exceeds frame_count ({source_geom.frame_count})"
         )
-    if shot.strategy != ShotStrategy.STATIC:
-        raise PlanValidationError(f"{prefix}.strategy must be 'static', got {shot.strategy!r}")
+    if not isinstance(cast(object, shot.strategy), ShotStrategy):
+        raise PlanValidationError(f"{prefix}.strategy must be a ShotStrategy")
     raw_reason = cast(object, shot.reason)
     if not isinstance(raw_reason, CropReason):
         raise PlanValidationError(f"{prefix}.reason must be a CropReason, got {raw_reason!r}")
@@ -355,9 +379,30 @@ def _validate_shot(
     _validate_applied_rect(
         shot.crop,
         source_geom=source_geom,
-        target=target,
+        crop_height=crop_height,
         prefix=f"{prefix}.crop",
     )
+    dynamic = shot.strategy == ShotStrategy.DYNAMIC
+    if dynamic != (shot.reason == CropReason.MOTION_SELECTED):
+        raise PlanValidationError(f"{prefix}.strategy and reason disagree")
+    if policy == PlanningPolicy.STATIC_ONLY and shot.reason not in (
+        CropReason.CENTERED_NO_FACES,
+        CropReason.ALL_FACES_RETAINED,
+        CropReason.INFEASIBLE_BEST_RETENTION,
+    ):
+        raise PlanValidationError(f"{prefix}.reason requires automatic planning policy")
+    if dynamic:
+        if len(shot.applied_tops) != end - start:
+            raise PlanValidationError(f"{prefix}.applied_tops must cover every shot frame")
+        legal_tops = legal_crop_tops(source_geom, crop_height)
+        for offset, raw_top in enumerate(shot.applied_tops):
+            field = f"{prefix}.applied_tops[{offset}]"
+            if require_strict_int(raw_top, field=field) not in legal_tops:
+                raise PlanValidationError(f"{field} is out of bounds or off-grid")
+        if all(top == shot.applied_tops[0] for top in shot.applied_tops):
+            raise PlanValidationError(f"{prefix}.applied_tops must move for a dynamic shot")
+    elif shot.applied_tops:
+        raise PlanValidationError(f"{prefix}.applied_tops must be omitted for a static shot")
 
     for reg_idx, reg in enumerate(shot.protected_regions):
         reg_prefix = f"{prefix}.protected_regions[{reg_idx}]"
@@ -404,7 +449,10 @@ def _validate_shot(
         raise PlanValidationError(
             f"{prefix} with reason 'centered_no_faces' cannot carry protected_regions"
         )
-    if shot.reason != CropReason.INFEASIBLE_BEST_RETENTION and shot.clipped_observations:
+    if (
+        shot.reason in (CropReason.CENTERED_NO_FACES, CropReason.ALL_FACES_RETAINED)
+        and shot.clipped_observations
+    ):
         raise PlanValidationError(
             f"{prefix} with reason {shot.reason.value!r} cannot carry clipped_observations"
         )
@@ -433,6 +481,14 @@ def validate_crop_plan(plan: CropPlan) -> None:
     if not plan.shots:
         raise PlanValidationError("shots must contain at least one shot covering [0, frame_count)")
 
+    if not isinstance(cast(object, plan.policy), PlanningPolicy):
+        raise PlanValidationError("policy must be a PlanningPolicy")
+    if plan.policy == PlanningPolicy.AUTO:
+        _validate_non_empty_token(plan.profile_id, field="profile_id")
+    elif plan.profile_id is not None:
+        raise PlanValidationError("profile_id must be omitted for static-only planning")
+
+    crop_height = select_crop_height(plan.source_geometry, plan.target.dar)
     expected_start = 0
     for idx, shot in enumerate(plan.shots):
         expected_start = _validate_shot(
@@ -440,7 +496,8 @@ def validate_crop_plan(plan: CropPlan) -> None:
             index=idx,
             expected_start=expected_start,
             source_geom=plan.source_geometry,
-            target=plan.target,
+            crop_height=crop_height,
+            policy=plan.policy,
         )
 
     if expected_start != plan.source_geometry.frame_count:
@@ -502,6 +559,8 @@ def plan_to_dict(plan: CropPlan) -> dict[str, object]:
             },
             "reason": shot.reason.value,
         }
+        if shot.applied_tops:
+            shot_dict["applied_tops"] = list(shot.applied_tops)
         if shot.protected_regions:
             shot_dict["protected_regions"] = [
                 {
@@ -528,8 +587,9 @@ def plan_to_dict(plan: CropPlan) -> dict[str, object]:
             ]
         shots_list.append(shot_dict)
 
-    return {
+    payload: dict[str, object] = {
         "schema_version": plan.schema_version,
+        "policy": plan.policy.value,
         "source": {
             "content_sha256": plan.source.content_sha256,
             "byte_size": plan.source.byte_size,
@@ -550,6 +610,9 @@ def plan_to_dict(plan: CropPlan) -> dict[str, object]:
         },
         "shots": shots_list,
     }
+    if plan.profile_id is not None:
+        payload["profile_id"] = plan.profile_id
+    return payload
 
 
 def _require_mapping(
@@ -644,9 +707,23 @@ def plan_from_dict(raw: object) -> CropPlan:
         )
 
     root_keys = frozenset(
-        {"schema_version", "source", "stream", "source_geometry", "target", "shots"}
+        {"schema_version", "policy", "source", "stream", "source_geometry", "target", "shots"}
     )
-    root = _require_mapping(raw_root, field="plan", allowed_keys=root_keys, required_keys=root_keys)
+    root = _require_mapping(
+        raw_root, field="plan", allowed_keys=root_keys | {"profile_id"}, required_keys=root_keys
+    )
+    raw_policy = root["policy"]
+    if not isinstance(raw_policy, str):
+        raise PlanValidationError("policy must be a string")
+    try:
+        policy = PlanningPolicy(raw_policy)
+    except ValueError as exc:
+        raise PlanValidationError(f"Unknown policy: {raw_policy!r}") from exc
+    profile_id = (
+        _validate_non_empty_token(root["profile_id"], field="profile_id")
+        if "profile_id" in root
+        else None
+    )
 
     src_keys = frozenset({"content_sha256", "byte_size"})
     src_obj = _require_mapping(
@@ -715,7 +792,9 @@ def plan_from_dict(raw: object) -> CropPlan:
     raw_shots = _require_list(root["shots"], field="shots")
     shots: list[ShotPlan] = []
     shot_req = frozenset({"start_frame", "end_frame_exclusive", "strategy", "crop", "reason"})
-    shot_allowed = shot_req | frozenset({"protected_regions", "clipped_observations"})
+    shot_allowed = shot_req | frozenset(
+        {"protected_regions", "clipped_observations", "applied_tops"}
+    )
     rect_keys = frozenset({"left", "top", "right", "bottom"})
     for idx, raw_shot in enumerate(raw_shots):
         s_field = f"shots[{idx}]"
@@ -775,6 +854,18 @@ def plan_from_dict(raw: object) -> CropPlan:
                     )
                 )
 
+        applied_tops: tuple[int, ...] = ()
+        if "applied_tops" in s_obj:
+            if strategy == ShotStrategy.STATIC:
+                raise PlanValidationError(
+                    f"{s_field}.applied_tops must be omitted for a static shot"
+                )
+            field = f"{s_field}.applied_tops"
+            applied_tops = tuple(
+                require_strict_int(top, field=f"{field}[{offset}]")
+                for offset, top in enumerate(_require_list(s_obj["applied_tops"], field=field))
+            )
+
         shots.append(
             ShotPlan(
                 start_frame=require_non_negative_int(
@@ -788,6 +879,7 @@ def plan_from_dict(raw: object) -> CropPlan:
                 reason=reason,
                 protected_regions=tuple(regions),
                 clipped_observations=tuple(clipped),
+                applied_tops=applied_tops,
             )
         )
 
@@ -798,6 +890,8 @@ def plan_from_dict(raw: object) -> CropPlan:
         source_geometry=source_geometry,
         target=target,
         shots=tuple(shots),
+        policy=policy,
+        profile_id=profile_id,
     )
     validate_crop_plan(plan)
     return plan

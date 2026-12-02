@@ -15,6 +15,7 @@ from numpy.typing import NDArray
 
 from facescope.analysis import iter_decoded_bgr_frames
 from facescope.errors import RenderError
+from facescope.evaluation import COMPARISON_LABELS, comparison_paths
 from facescope.geometry import centered_crop_top, select_crop_height
 from facescope.inspection import inspect_mkv_source
 from facescope.plan import CropPlan, ShotPlan, validate_plan_for_source
@@ -59,9 +60,10 @@ def draw_debug_overlay(
     )
 
     shot_idx, shot = _shot_index_for_frame(plan, frame_index)
-    crop_h = int(shot.crop.height)
-    applied_top = int(shot.crop.top)
-    applied_bottom = int(shot.crop.bottom)
+    crop = shot.crop_at_frame(frame_index)
+    crop_h = int(crop.height)
+    applied_top = int(crop.top)
+    applied_bottom = int(crop.bottom)
     center_top = centered_crop_top(geom, select_crop_height(geom, plan.target.dar))
     center_bottom = center_top + crop_h
 
@@ -78,6 +80,10 @@ def draw_debug_overlay(
         1,
         cv2.LINE_AA,
     )
+
+    if shot.applied_tops:
+        _draw_dashed_hline(display_frame, int(shot.crop.top), (0, 170, 255))
+        _draw_dashed_hline(display_frame, int(shot.crop.bottom) - 1, (0, 170, 255))
 
     # Applied FaceScope crop: solid green
     cv2.rectangle(
@@ -119,7 +125,8 @@ def draw_debug_overlay(
 
     banner = (
         f"frame {frame_index} | shot {shot_idx} [{shot.start_frame},{shot.end_frame_exclusive}) | "
-        f"{shot.reason.value} | y={applied_top}..{applied_bottom}"
+        f"{shot.strategy.value}: {shot.reason.value} | y={applied_top}..{applied_bottom} | "
+        f"best static y={int(shot.crop.top)}"
     )
     cv2.rectangle(display_frame, (0, 0), (disp_w, 24), (0, 0, 0), -1)
     cv2.putText(
@@ -148,8 +155,7 @@ def render_comparison_frame(
     geom = plan.source_geometry
     crop_h = select_crop_height(geom, plan.target.dar)
     center_top = centered_crop_top(geom, crop_h)
-    _, shot = _shot_index_for_frame(plan, frame_index)
-    applied_top = int(shot.crop.top)
+    applied_top = int(plan.crop_at_frame(frame_index).top)
 
     display_clean = cast(
         NDArray[np.uint8],
@@ -185,6 +191,40 @@ def render_comparison_frame(
     return combined[:even_h, :even_w]
 
 
+def _four_path_panel(
+    frame_bgr: NDArray[np.uint8],
+    frame_index: int,
+    plan: CropPlan,
+    shot: ShotPlan,
+    paths: tuple[tuple[int, ...], ...],
+) -> NDArray[np.uint8]:
+    height = int(shot.crop.height)
+    panel_h = max(2, 2 * (plan.source_geometry.stored_height // 4))
+    panel_w = max(2, 2 * round(panel_h * float(plan.target.dar) / 2))
+    offset = frame_index - shot.start_frame
+    panels: list[NDArray[np.uint8]] = []
+    for label, path in zip(COMPARISON_LABELS, paths, strict=True):
+        top = path[offset]
+        panel = cv2.resize(
+            frame_bgr[top : top + height], (panel_w, panel_h), interpolation=cv2.INTER_AREA
+        )
+        caption = f"{label} | frame {frame_index} | y={top}"
+        if label == "Selected":
+            caption += f" | {shot.strategy.value}"
+        cv2.rectangle(panel, (0, 0), (panel_w, 23), (0, 0, 0), -1)
+        cv2.putText(panel, caption, (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1)
+        panels.append(cast(NDArray[np.uint8], panel))
+    return np.vstack((np.hstack(panels[:2]), np.hstack(panels[2:])))
+
+
+def render_four_path_frame(
+    frame_bgr: NDArray[np.uint8], *, frame_index: int, plan: CropPlan
+) -> NDArray[np.uint8]:
+    """Build a labeled 2-by-2 diagnostic from four crops of the same source frame."""
+    shot = plan.shot_at_frame(frame_index)
+    return _four_path_panel(frame_bgr, frame_index, plan, shot, comparison_paths(plan, shot))
+
+
 def render_comparison_video(
     plan: CropPlan,
     source_path: str | os.PathLike[str],
@@ -192,8 +232,9 @@ def render_comparison_video(
     *,
     preset: str = "ultrafast",
     crf: int = 18,
+    four_paths: bool = False,
 ) -> Path:
-    """Render a standalone diagnostic comparison MKV separately from clean viewer output."""
+    """Render a synchronized comparison at nominal frame rate, separate from clean replay."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
         raise RenderError("Missing 'ffmpeg' on PATH")
@@ -221,7 +262,20 @@ def render_comparison_video(
         first_frame = next(frames_iter, None)
         if first_frame is None:
             raise RenderError("Source yielded 0 frames for comparison view")
-        first_panel = render_comparison_frame(first_frame, frame_index=0, plan=plan)
+        all_paths = tuple(comparison_paths(plan, shot) for shot in plan.shots) if four_paths else ()
+        shot_index = 0
+
+        def panel_for(frame: NDArray[np.uint8], index: int) -> NDArray[np.uint8]:
+            nonlocal shot_index
+            if not four_paths:
+                return render_comparison_frame(frame, frame_index=index, plan=plan)
+            if index >= plan.shots[shot_index].end_frame_exclusive:
+                shot_index += 1
+            return _four_path_panel(
+                frame, index, plan, plan.shots[shot_index], all_paths[shot_index]
+            )
+
+        first_panel = panel_for(first_frame, 0)
         out_h, out_w = first_panel.shape[:2]
 
         cmd = [
@@ -257,7 +311,7 @@ def render_comparison_video(
         try:
             proc.stdin.write(first_panel.tobytes())
             for idx, frame in enumerate(frames_iter, start=1):
-                panel = render_comparison_frame(frame, frame_index=idx, plan=plan)
+                panel = panel_for(frame, idx)
                 proc.stdin.write(panel.tobytes())
             proc.stdin.close()
         except BrokenPipeError:
