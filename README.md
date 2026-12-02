@@ -80,6 +80,26 @@ render_comparison_video(reloaded, source, Path("output/clip_compare.mkv"), four_
 
 Automatic planning defaults to `DEFAULT_MOTION_PROFILE` (`grid-7s-v1`). Its speed ceiling is 1/7 crop height per second and its acceleration ceiling is 5 crop heights per second squared. A caller can pass a different named `MotionProfile`. Travel, velocity-change and acceleration-change penalties default to `1/100`, `1/1000` and `1/10000` respectively. Discrete row alignment and presentation times determine which moves actually fit the limits. A saved plan contains the applied rows; replay does not rerun detection or optimization.
 
+## Optional composition for fixed crops
+
+Pass `composition=True` to refine fixed shots after the selected planning policy runs. The refinement favors preserving the eyes' relative height in the source and leaving some clearance above the detected face box. That clearance is only a proxy: the detector does not measure hair, hats, or the top of the head.
+
+The option uses eye points from the same face detection pass. It never crops away more of any observed face, starts motion, or changes the rows of an already moving shot. If the eyes are unusable or no legal placement improves the score, it keeps the original crop. The option is off by default.
+
+```python
+from facescope import compare_composition
+
+planning = plan_video(source, model_path=model, policy=PlanningPolicy.AUTO, composition=True)
+plan = planning.plan
+for shot in compare_composition(plan):
+    print(shot.start_frame, shot.end_frame_exclusive, shot.reason)
+
+# Compare the policy baseline (left) with the selected crop (right).
+render_comparison_video(plan, source, Path("output/composition_compare.mkv"), composition_pair=True)
+```
+
+Play the comparison at normal speed to judge eye placement and visible headroom, including close-ups and multi-person shots. Save and replay the selected plan as above; replay uses the recorded crop and does not need the detector or recompute composition.
+
 ## Short review procedure
 
 1. Use distinct short excerpts: a moving person whose face is clipped by **best static**, not merely by center crop, and a stationary dialogue control. Keep them separate from any excerpts used to tune a profile.

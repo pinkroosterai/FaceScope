@@ -13,6 +13,7 @@ from facescope.geometry import centered_crop_top, legal_crop_tops, select_crop_h
 from facescope.motion import MotionMetrics, measure_motion
 from facescope.plan import (
     ClippedObservation,
+    CompositionReason,
     CropPlan,
     CropReason,
     ProtectedRegionEvidence,
@@ -233,7 +234,7 @@ def comparison_paths(plan: CropPlan, shot: ShotPlan) -> tuple[tuple[int, ...], .
         (center,) * count,
         (static,) * count,
         tuple(tracked),
-        shot.applied_tops or (static,) * count,
+        shot.applied_tops or (int(shot.crop_at_frame(shot.start_frame).top),) * count,
     )
 
 
@@ -251,6 +252,94 @@ def _score_path(
         if retained < 1:
             clips.append(ClippedObservation(box.frame_index, box.track_id, retained, box.weight))
     return retained_sum / weight_sum if weight_sum else None, tuple(clips)
+
+
+@dataclass(frozen=True, slots=True)
+class CompositionMetrics:
+    """Weighted picture-height fractions and face retention for one path."""
+
+    eye_deviation: Fraction | None
+    box_top_clearance: Fraction | None
+    retention: Fraction | None
+    clipped: tuple[ClippedObservation, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CompositionComparison:
+    """One shot compared to the exact placement selected before composition."""
+
+    start_frame: int
+    end_frame_exclusive: int
+    reason: CompositionReason
+    baseline_tops: tuple[int, ...]
+    selected_tops: tuple[int, ...]
+    observation_count: int
+    usable_eye_count: int
+    worsened_observation_count: int
+    baseline: CompositionMetrics
+    selected: CompositionMetrics
+
+
+def _composition_metrics(
+    shot: ShotPlan, tops: tuple[int, ...], source_height: int
+) -> CompositionMetrics:
+    height = int(shot.crop.height)
+    eye_sum = eye_weight = clearance_sum = total_weight = Fraction(0)
+    for region in shot.protected_regions:
+        top = tops[region.frame_index - shot.start_frame]
+        clearance_sum += region.weight * (region.top - top) / height
+        total_weight += region.weight
+        eye = region.eye_midpoint_y
+        if eye is not None:
+            eye_sum += region.weight * abs((eye - top) / height - eye / source_height)
+            eye_weight += region.weight
+    retention, clips = _score_path(shot, tops)
+    return CompositionMetrics(
+        eye_sum / eye_weight if eye_weight else None,
+        clearance_sum / total_weight if total_weight else None,
+        retention,
+        clips,
+    )
+
+
+def compare_composition(plan: CropPlan) -> tuple[CompositionComparison, ...]:
+    """Compare baseline and selected rows on identical saved evidence, without analysis."""
+    validate_crop_plan(plan)
+    if plan.composition_profile_id is None:
+        raise PlanValidationError("Composition comparison requires a composition plan")
+    comparisons: list[CompositionComparison] = []
+    for shot in plan.shots:
+        count = shot.end_frame_exclusive - shot.start_frame
+        baseline_tops = shot.applied_tops or (int(shot.crop.top),) * count
+        selected_tops = (
+            shot.applied_tops or (int(shot.crop_at_frame(shot.start_frame).top),) * count
+        )
+        height = plan.source_geometry.stored_height
+        baseline = _composition_metrics(shot, baseline_tops, height)
+        selected = _composition_metrics(shot, selected_tops, height)
+        before = {
+            (clip.frame_index, clip.track_id): clip.retained_fraction for clip in baseline.clipped
+        }
+        assert shot.composition_reason is not None
+        comparisons.append(
+            CompositionComparison(
+                shot.start_frame,
+                shot.end_frame_exclusive,
+                shot.composition_reason,
+                baseline_tops,
+                selected_tops,
+                len(shot.protected_regions),
+                sum(region.eye_midpoint_y is not None for region in shot.protected_regions),
+                sum(
+                    clip.retained_fraction
+                    < before.get((clip.frame_index, clip.track_id), Fraction(1))
+                    for clip in selected.clipped
+                ),
+                baseline,
+                selected,
+            )
+        )
+    return tuple(comparisons)
 
 
 def compare_crop_paths(

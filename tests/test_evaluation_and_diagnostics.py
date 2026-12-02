@@ -13,6 +13,7 @@ from numpy.typing import NDArray
 
 from facescope import (
     AdaptiveCutDetector,
+    CompositionReason,
     CropReason,
     EncodingConfig,
     FaceObservation,
@@ -23,6 +24,7 @@ from facescope import (
     SourceGeometry,
     SourceIdentity,
     StreamIdentity,
+    compare_composition,
     compare_crop_paths,
     draw_debug_overlay,
     evaluate_crop_plan,
@@ -30,6 +32,7 @@ from facescope import (
     plan_video,
     render_comparison_frame,
     render_comparison_video,
+    render_composition_frame,
     render_four_path_frame,
     replay_crop_plan,
 )
@@ -244,3 +247,67 @@ def test_four_paths_share_frames_and_ignore_cut_travel_and_missing_faces() -> No
     fallback_report = compare_crop_paths(fallback_plan, times, source_duration_seconds=9)
     assert fallback_report.fallback_counts == {CropReason.SOLVER_FAILED: 1}
     assert fallback_report.fallback_rate == Fraction(1, 2)
+
+    # The moving reference must use the actual automatic path, not its static row.
+    composed = replace(
+        plan,
+        composition_profile_id="fixture",
+        shots=(
+            replace(dynamic, composition_reason=CompositionReason.MOVING_UNCHANGED),
+            replace(plan.shots[1], composition_reason=CompositionReason.NO_USABLE_EYES),
+        ),
+    )
+    moving, empty = compare_composition(composed)
+    assert moving.baseline_tops == moving.selected_tops == (0, 0, 0, 0, 70, 70)
+    assert moving.baseline == moving.selected and moving.baseline.retention == 1
+    assert empty.baseline.retention is None and empty.selected.eye_deviation is None
+    pair = render_composition_frame(source, frame_index=4, plan=composed)
+    assert np.array_equal(pair[24:, :160], pair[24:, 160:])
+
+
+def test_composition_comparison_reports_exact_metrics_and_keeps_best_static_label() -> None:
+    plan = plan_static_shots(
+        source=SourceIdentity("sha256:" + ("c" * 64), 1024),
+        stream=StreamIdentity(0, "h264"),
+        source_geometry=SourceGeometry(160, 160, Fraction(1), 1, GridSpec(2, 2)),
+        target_dar=Fraction(16, 9),
+        output_grid=GridSpec(2, 2),
+        shot_ranges=[(0, 1)],
+        observations=[
+            FaceObservation(
+                0, 0, Fraction(60), Fraction(42), Fraction(90), Fraction(66), Fraction(1)
+            )
+        ],
+    )
+    (shot,) = plan.shots
+    composed = replace(
+        plan,
+        composition_profile_id="fixture",
+        shots=(
+            replace(
+                shot,
+                composed_top=22,
+                composition_reason=CompositionReason.ADJUSTED,
+                protected_regions=(
+                    replace(shot.protected_regions[0], eye_midpoint_y=Fraction(50)),
+                ),
+            ),
+        ),
+    )
+    (report,) = compare_composition(composed)
+    assert report.baseline_tops == (34,) and report.selected_tops == (22,)
+    assert report.baseline.eye_deviation == Fraction(97, 720)
+    assert report.selected.eye_deviation == Fraction(1, 720)
+    assert report.baseline.box_top_clearance == Fraction(8, 90)
+    assert report.selected.box_top_clearance == Fraction(20, 90)
+    assert report.observation_count == report.usable_eye_count == 1
+    assert report.worsened_observation_count == 0
+    assert report.baseline.retention == report.selected.retention == 1
+    assert report.baseline.clipped == report.selected.clipped == ()
+    (_, best, _, selected) = (
+        compare_crop_paths(composed, (Fraction(0),), source_duration_seconds=1).shots[0].paths
+    )
+    assert best.tops == (34,) and selected.tops == (22,)
+    source = np.broadcast_to(np.arange(160, dtype=np.uint8)[:, None, None], (160, 160, 3)).copy()
+    pair = render_composition_frame(source, frame_index=0, plan=composed)
+    assert (pair[40, 100, 0], pair[40, 260, 0]) == (74, 62)

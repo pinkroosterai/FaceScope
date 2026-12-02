@@ -81,7 +81,7 @@ def _sendcmd_script(plan: CropPlan, inspected: InspectedSource) -> str:
     pts_times = inspected.frame_pts_times
     previous: int | None = None
     for shot in plan.shots:
-        tops = shot.applied_tops or (int(shot.crop.top),)
+        tops = shot.applied_tops or (int(shot.crop_at_frame(shot.start_frame).top),)
         for frame, top in enumerate(tops, start=shot.start_frame):
             if previous is not None and top != previous:
                 # Place the command strictly between adjacent MKV presentation times.

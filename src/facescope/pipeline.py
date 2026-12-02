@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import cast
@@ -27,9 +28,12 @@ from facescope.plan import (
     validate_crop_plan,
 )
 from facescope.planner import (
+    COMPOSITION_PROFILE_ID,
+    FaceObservation,
     ImportanceWeights,
     can_consider_motion,
     plan_static_shots,
+    refine_fixed_shot,
     select_applied_shot,
 )
 from facescope.solver import solve_shot_candidate
@@ -81,6 +85,33 @@ def _apply_motion(
     return plan
 
 
+def _apply_composition(baseline: CropPlan, observations: Sequence[FaceObservation]) -> CropPlan:
+    eye_heights = {
+        (obs.frame_index, obs.track_id): (obs.eyes[0][1] + obs.eyes[1][1]) / 2
+        for obs in observations
+        if obs.eyes is not None
+    }
+    shots = tuple(
+        refine_fixed_shot(
+            replace(
+                shot,
+                protected_regions=tuple(
+                    replace(
+                        region,
+                        eye_midpoint_y=eye_heights.get((region.frame_index, region.track_id)),
+                    )
+                    for region in shot.protected_regions
+                ),
+            ),
+            baseline.source_geometry,
+        )
+        for shot in baseline.shots
+    )
+    plan = replace(baseline, shots=shots, composition_profile_id=COMPOSITION_PROFILE_ID)
+    validate_crop_plan(plan)
+    return plan
+
+
 def plan_video(
     source_path: str | os.PathLike[str],
     *,
@@ -96,6 +127,7 @@ def plan_video(
     policy: PlanningPolicy = PlanningPolicy.STATIC_ONLY,
     motion_profile: MotionProfile | None = None,
     strict: bool = False,
+    composition: bool = False,
 ) -> PlanningResult:
     """Analyze media once and plan. Strict mode raises on optimization failures only."""
     if not isinstance(cast(object, policy), PlanningPolicy):
@@ -109,6 +141,8 @@ def plan_video(
         raise PlanValidationError("motion_profile must be omitted for static-only planning")
     if not isinstance(cast(object, strict), bool):
         raise PlanValidationError("strict must be a bool")
+    if not isinstance(cast(object, composition), bool):
+        raise PlanValidationError("composition must be a bool")
     resolved_grid = GridSpec(x_step=2, y_step=2) if output_grid is None else output_grid
     inspected = inspect_mkv_source(source_path)
 
@@ -137,6 +171,8 @@ def plan_video(
     )
     if motion_profile is not None:
         plan = _apply_motion(plan, inspected, motion_profile, strict=strict)
+    if composition:
+        plan = _apply_composition(plan, observations)
     return PlanningResult(
         plan=plan,
         inspected=inspected,

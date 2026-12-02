@@ -14,6 +14,7 @@ from facescope import (
     PLAN_SCHEMA_VERSION,
     AppliedRect,
     ClippedObservation,
+    CompositionReason,
     CropPlan,
     CropReason,
     FaceScopeError,
@@ -281,7 +282,7 @@ def test_equal_dar_requires_no_vertical_crop() -> None:
         validate_crop_plan(cropped)
 
 
-@pytest.mark.parametrize("bad_version", [0, 1, 3, -1, "2", True, 2.0, None])
+@pytest.mark.parametrize("bad_version", [0, 1, 2, 4, -1, "3", True, 3.0, None])
 def test_unknown_or_malformed_version_rejected(bad_version: object) -> None:
     payload = plan_to_dict(_sample_anamorphic_plan())
     payload["schema_version"] = bad_version
@@ -501,6 +502,47 @@ def test_invalid_applied_path_rejected(tops: object) -> None:
     assert isinstance(shots, list)
     shots[2]["applied_tops"] = tops
     with pytest.raises(PlanValidationError, match="applied_tops"):
+        plan_from_dict(payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("composed_top", 11),
+        ("composed_top", 114),
+        ("composed_top", 10),
+        ("composed_top", True),
+        ("composition_reason", "moving_unchanged"),
+        ("composition_reason", "no_usable_eyes"),
+        ("composition_reason", "unknown"),
+    ],
+)
+def test_inconsistent_composition_payload_rejected(field: str, value: object) -> None:
+    base = _sample_mixed_plan()
+    empty, fixed, moving = base.shots
+    composed = replace(
+        base,
+        composition_profile_id="test-composition",
+        shots=(
+            replace(empty, composition_reason=CompositionReason.NO_USABLE_EYES),
+            replace(
+                fixed,
+                composition_reason=CompositionReason.ADJUSTED,
+                composed_top=12,
+                protected_regions=tuple(
+                    replace(region, eye_midpoint_y=(region.top + region.bottom) / 2)
+                    for region in fixed.protected_regions
+                ),
+            ),
+            replace(moving, composition_reason=CompositionReason.MOVING_UNCHANGED),
+        ),
+    )
+    payload = plan_to_dict(composed)
+    assert plan_from_dict(payload) == composed
+    shots = payload["shots"]
+    assert isinstance(shots, list)
+    shots[1][field] = value
+    with pytest.raises(PlanValidationError):
         plan_from_dict(payload)
 
 

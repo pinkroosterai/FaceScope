@@ -6,6 +6,8 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from math import ceil, floor
+from typing import Final
 
 from facescope.errors import InvalidCandidateError, PlanValidationError
 from facescope.geometry import (
@@ -19,6 +21,7 @@ from facescope.plan import (
     PLAN_SCHEMA_VERSION,
     AppliedRect,
     ClippedObservation,
+    CompositionReason,
     CropPlan,
     CropReason,
     GridSpec,
@@ -51,6 +54,7 @@ class FaceObservation:
     right: Fraction
     bottom: Fraction
     confidence: Fraction
+    eyes: tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +81,77 @@ def retained_vertical_fraction(
     if overlap <= 0:
         return Fraction(0, 1)
     return overlap / region_height
+
+
+COMPOSITION_PROFILE_ID: Final[str] = "fixed-composition-trial-v1"
+_CLEARANCE_TARGET: Final[Fraction] = Fraction(1, 3)
+_CLEARANCE_WEIGHT: Final[Fraction] = Fraction(1, 2)
+
+
+def _composition_loss(
+    regions: Sequence[ProtectedRegionEvidence], top: int, height: int, source_height: int
+) -> Fraction:
+    # Both terms are fractions of a picture height. No eye position is imputed.
+    loss = Fraction(0)
+    for region in regions:
+        eye_y = region.eye_midpoint_y
+        if eye_y is not None:
+            loss += region.weight * abs((eye_y - top) / height - eye_y / source_height)
+        clearance = region.top - top
+        target = min(region.top, (region.bottom - region.top) * _CLEARANCE_TARGET)
+        loss += region.weight * _CLEARANCE_WEIGHT * max(Fraction(0), target - clearance) / height
+    return loss
+
+
+def refine_fixed_shot(shot: ShotPlan, geometry: SourceGeometry) -> ShotPlan:
+    """Compare aligned fixed rows without reducing any observed face's retention."""
+    if shot.strategy == ShotStrategy.DYNAMIC:
+        return replace(shot, composition_reason=CompositionReason.MOVING_UNCHANGED)
+
+    regions = shot.protected_regions
+    if not any(region.eye_midpoint_y is not None for region in regions):
+        return replace(shot, composition_reason=CompositionReason.NO_USABLE_EYES)
+
+    baseline = int(shot.crop.top)
+    height = int(shot.crop.height)
+    legal = legal_crop_tops(geometry, height)
+    low, high = Fraction(legal[0]), Fraction(legal[-1])
+    for region in regions:
+        overlap = min(region.bottom, baseline + height) - max(region.top, baseline)
+        if overlap > 0:
+            low = max(low, region.top + overlap - height)
+            high = min(high, region.bottom - overlap)
+
+    step = legal.step
+    minimum, maximum = ceil(low / step), floor(high / step)
+    origin = baseline // step
+
+    def loss(index: int) -> Fraction:
+        return _composition_loss(regions, index * step, height, geometry.stored_height)
+
+    # The loss is convex (absolute displacement and a one-sided deficit).
+    # Search only toward a strictly improving neighbor, stopping at the closest tied minimum.
+    baseline_loss = loss(origin)
+    if origin > minimum and loss(origin - 1) < baseline_loss:
+        left, right = minimum, origin - 1
+        while left < right:
+            mid = (left + right) // 2
+            if loss(mid) < loss(mid + 1):
+                right = mid
+            else:
+                left = mid + 1
+    elif origin < maximum and loss(origin + 1) < baseline_loss:
+        left, right = origin + 1, maximum
+        while left < right:
+            mid = (left + right) // 2
+            if loss(mid) <= loss(mid + 1):
+                right = mid
+            else:
+                left = mid + 1
+    else:
+        return replace(shot, composition_reason=CompositionReason.NO_IMPROVEMENT)
+
+    return replace(shot, composition_reason=CompositionReason.ADJUSTED, composed_top=left * step)
 
 
 def _validate_weights(weights: ImportanceWeights) -> ImportanceWeights:

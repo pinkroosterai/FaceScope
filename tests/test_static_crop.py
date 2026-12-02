@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from fractions import Fraction
 
 import pytest
 
 from facescope import (
+    CompositionReason,
     CropReason,
     FaceObservation,
     GridSpec,
@@ -26,7 +28,7 @@ from facescope import (
 )
 from facescope.errors import InvalidCandidateError
 from facescope.motion import measure_motion
-from facescope.planner import select_applied_shot
+from facescope.planner import refine_fixed_shot, select_applied_shot
 
 _DUMMY_SOURCE = SourceIdentity(content_sha256="sha256:" + ("b" * 64), byte_size=2048)
 _DUMMY_STREAM = StreamIdentity(stream_index=0, codec_name="ffv1")
@@ -553,3 +555,89 @@ def test_motion_uses_interval_midpoints_and_counts_stops() -> None:
     assert single.travel == 0
     assert single.stationary_ratio is single.peak_speed is single.peak_acceleration is None
     assert single.peak_jerk is None
+
+
+@pytest.mark.parametrize("sar", [Fraction(1), Fraction(2)])
+@pytest.mark.parametrize(
+    ("face", "other", "expected", "reason"),
+    [
+        ((42, 66, Fraction(50)), None, 22, CompositionReason.ADJUSTED),
+        ((42, 66, Fraction(50)), (100, 124), 34, CompositionReason.NO_IMPROVEMENT),
+        ((4, 28, Fraction(8)), None, 4, CompositionReason.NO_IMPROVEMENT),
+        ((72, 96, Fraction(80)), None, 34, CompositionReason.NO_IMPROVEMENT),
+        ((42, 66, Fraction(368, 7)), None, 24, CompositionReason.ADJUSTED),
+        ((42, 66, None), None, 34, CompositionReason.NO_USABLE_EYES),
+    ],
+)
+def test_fixed_composition_against_exhaustive_oracle(
+    sar: Fraction,
+    face: tuple[int, int, Fraction | None],
+    other: tuple[int, int] | None,
+    expected: int,
+    reason: CompositionReason,
+) -> None:
+    geom = SourceGeometry(int(160 / sar), 160, sar, 1, GridSpec(2, 2))
+    target = select_output_raster(geom, Fraction(16, 9), GridSpec(2, 2))
+    boxes = [face]
+    if other is not None:
+        boxes.append((*other, None))
+    observations = [
+        FaceObservation(
+            0,
+            i,
+            Fraction(60),
+            Fraction(top),
+            Fraction(80),
+            Fraction(bottom),
+            Fraction(1),
+            None if eye is None else ((Fraction(65), eye), (Fraction(75), eye)),
+        )
+        for i, (top, bottom, eye) in enumerate(boxes)
+    ]
+    baseline = plan_static_shot(
+        start_frame=0,
+        end_frame_exclusive=1,
+        source_geometry=geom,
+        target=target,
+        observations=observations,
+    )
+    baseline = replace(
+        baseline,
+        protected_regions=tuple(
+            replace(region, eye_midpoint_y=boxes[region.track_id][2])
+            for region in baseline.protected_regions
+        ),
+    )
+    base_top = int(baseline.crop.top)
+    assert baseline.crop.height == 90
+
+    def coverage(row: int) -> list[int]:
+        return [sum(top <= y < bottom for y in range(row, row + 90)) for top, bottom, _ in boxes]
+
+    def score(row: int) -> Fraction:
+        value = Fraction(0)
+        for region in baseline.protected_regions:
+            top, bottom, eye = boxes[region.track_id]
+            # Multiply the loss by 90 throughout; same units, independent expression.
+            clearance_deficit = max(
+                Fraction(0), row - max(Fraction(0), top - Fraction(bottom - top, 3))
+            )
+            eye_error = 0 if eye is None else abs(row - eye * Fraction(7, 16))
+            value += region.weight * (eye_error + clearance_deficit / 2)
+        return value
+
+    safe = [
+        y
+        for y in range(0, 71, 2)
+        if all(a >= b for a, b in zip(coverage(y), coverage(base_top), strict=True))
+    ]
+    oracle = (
+        base_top
+        if face[2] is None
+        else min(safe, key=lambda row: (score(row), abs(row - base_top), row))
+    )
+    chosen = refine_fixed_shot(baseline, geom)
+    assert oracle == chosen.crop_at_frame(0).top == expected
+    assert chosen.composition_reason == reason
+    assert chosen.reason == baseline.reason and chosen.crop == baseline.crop
+    assert coverage(expected) == coverage(base_top)

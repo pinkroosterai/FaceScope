@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import shutil
 import subprocess
@@ -45,6 +46,13 @@ class AnalysisTransform:
     display_height: Fraction
 
 
+type _BoxEvidence = tuple[Fraction, Fraction, Fraction, Fraction, Fraction]
+type _DisplayEyes = tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]]
+type _DisplayDetection = (
+    _BoxEvidence | tuple[Fraction, Fraction, Fraction, Fraction, Fraction, _DisplayEyes]
+)
+
+
 @dataclass(frozen=True, slots=True)
 class RawDetection:
     """Single detection emitted in analysis-canvas pixel coordinates."""
@@ -54,6 +62,10 @@ class RawDetection:
     right: float | Fraction
     bottom: float | Fraction
     confidence: float | Fraction
+    eyes: (
+        tuple[tuple[float | Fraction, float | Fraction], tuple[float | Fraction, float | Fraction]]
+        | None
+    ) = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +182,7 @@ def _to_exact_rational(value: float | Fraction) -> Fraction:
 def invert_canvas_box(
     detection: RawDetection,
     transform: AnalysisTransform,
-) -> tuple[Fraction, Fraction, Fraction, Fraction, Fraction] | None:
+) -> _BoxEvidence | None:
     """Invert a canvas-space box back into clamped display coordinates and rational confidence."""
     c_left = _to_exact_rational(detection.left)
     c_top = _to_exact_rational(detection.top)
@@ -196,6 +208,62 @@ def invert_canvas_box(
     if clamped_left >= clamped_right or clamped_top >= clamped_bottom:
         return None
     return clamped_left, clamped_top, clamped_right, clamped_bottom, conf
+
+
+def _eye_pair(value: object) -> tuple[object, object] | None:
+    if isinstance(value, tuple) and len(cast(tuple[object, ...], value)) == 2:
+        return cast(tuple[object, object], value)
+    return None
+
+
+def _invert_canvas_eye(
+    point: object, transform: AnalysisTransform
+) -> tuple[Fraction, Fraction] | None:
+    values = _eye_pair(point)
+    if values is None:
+        return None
+    x, y = values
+    if not isinstance(x, (int, float, Fraction)) or not isinstance(y, (int, float, Fraction)):
+        return None
+    if isinstance(x, bool) or isinstance(y, bool):
+        return None
+    if (isinstance(x, float) and not math.isfinite(x)) or (
+        isinstance(y, float) and not math.isfinite(y)
+    ):
+        return None
+    if not (transform.pad_x <= x < transform.pad_x + transform.resized_width):
+        return None
+    if not (transform.pad_y <= y < transform.pad_y + transform.resized_height):
+        return None
+    display_x = (
+        (_to_exact_rational(x) - transform.pad_x)
+        * transform.display_width
+        / transform.resized_width
+    )
+    display_y = (
+        (_to_exact_rational(y) - transform.pad_y)
+        * transform.display_height
+        / transform.resized_height
+    )
+    return display_x, display_y
+
+
+def _invert_canvas_eyes(
+    eyes: object, transform: AnalysisTransform, box: _BoxEvidence
+) -> _DisplayEyes | None:
+    values = _eye_pair(eyes)
+    if values is None:
+        return None
+    first = _invert_canvas_eye(values[0], transform)
+    second = _invert_canvas_eye(values[1], transform)
+    if first is None or second is None or first[0] == second[0]:
+        return None
+    left, top, right, bottom, _ = box
+    if not all(
+        left <= x < right and top <= y <= top + (bottom - top) * 2 / 3 for x, y in (first, second)
+    ):
+        return None
+    return first, second
 
 
 def verify_model_file(
@@ -296,6 +364,7 @@ class YuNetFaceDetector:
                     right=x + w,
                     bottom=y + h,
                     confidence=min(1.0, conf),
+                    eyes=((float(row[4]), float(row[5])), (float(row[6]), float(row[7]))),
                 )
             )
         return detections
@@ -367,7 +436,7 @@ def _box_iou(
 
 def associate_shot_tracks(
     shot_ranges: Sequence[tuple[int, int]],
-    frame_detections: Sequence[Sequence[tuple[Fraction, Fraction, Fraction, Fraction, Fraction]]],
+    frame_detections: Sequence[Sequence[_DisplayDetection]],
     *,
     config: TrackingConfig | None = None,
 ) -> list[FaceObservation]:
@@ -416,6 +485,7 @@ def associate_shot_tracks(
                         right=det[2],
                         bottom=det[3],
                         confidence=det[4],
+                        eyes=det[5] if len(det) == 6 else None,
                     )
                 )
 
@@ -434,6 +504,7 @@ def associate_shot_tracks(
                         right=det[2],
                         bottom=det[3],
                         confidence=det[4],
+                        eyes=det[5] if len(det) == 6 else None,
                     )
                 )
 
@@ -534,14 +605,15 @@ def analyze_video(
         frame_count=inspected.source_geometry.frame_count,
     )
 
-    frame_detections: list[list[tuple[Fraction, Fraction, Fraction, Fraction, Fraction]]] = []
+    frame_detections: list[list[_DisplayDetection]] = []
     for canvas in canvases:
         raw_dets = detector.detect(canvas)
-        inverted: list[tuple[Fraction, Fraction, Fraction, Fraction, Fraction]] = []
+        inverted: list[_DisplayDetection] = []
         for raw in raw_dets:
             box = invert_canvas_box(raw, transform)
             if box is not None:
-                inverted.append(box)
+                eyes = _invert_canvas_eyes(raw.eyes, transform, box)
+                inverted.append(box if eyes is None else (*box, eyes))
         frame_detections.append(inverted)
 
     observations = associate_shot_tracks(shot_ranges, frame_detections, config=tracking_config)

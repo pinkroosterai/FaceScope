@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import socket
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from typing import cast
@@ -19,6 +20,7 @@ from facescope import (
     YUNET_MODEL_FILENAME,
     AdaptiveCutDetector,
     AnalysisError,
+    CompositionReason,
     CropReason,
     FaceObservation,
     GridSpec,
@@ -33,7 +35,12 @@ from facescope import (
     SolverError,
     SourceGeometry,
     TrackingConfig,
+    YuNetFaceDetector,
+    analyze_video,
+    dump_plan_json,
+    inspect_mkv_source,
     invert_canvas_box,
+    load_plan_json,
     make_analysis_transform,
     plan_video,
     prepare_canvas,
@@ -170,6 +177,52 @@ def test_automatic_solver_stand_up_and_stationary_control(
     )
 
 
+@pytest.mark.parametrize("policy", list(PlanningPolicy))
+def test_composition_runs_after_policy_selection(
+    stand_up: tuple[Path, list[FaceObservation]],
+    monkeypatch: pytest.MonkeyPatch,
+    policy: PlanningPolicy,
+) -> None:
+    path, observations = stand_up
+    calls = 0
+
+    def analyze(
+        *_args: object, **_kwargs: object
+    ) -> tuple[tuple[tuple[int, int], ...], list[FaceObservation]]:
+        nonlocal calls
+        calls += 1
+        return ((0, 30), (30, 35)), [
+            replace(obs, eyes=((Fraction(66), Fraction(88)), (Fraction(84), Fraction(88))))
+            if obs.frame_index >= 30
+            else obs
+            for obs in observations
+        ]
+
+    monkeypatch.setattr(pipeline, "analyze_video", analyze)
+    profile = _TRIAL_PROFILE if policy == PlanningPolicy.AUTO else None
+    baseline = plan_video(path, policy=policy, motion_profile=profile).plan
+    assert (
+        baseline == plan_video(path, policy=policy, motion_profile=profile, composition=False).plan
+    )
+    selected = plan_video(path, policy=policy, motion_profile=profile, composition=True).plan
+    assert (
+        selected == plan_video(path, policy=policy, motion_profile=profile, composition=True).plan
+    )
+    assert calls == 4
+    loaded = load_plan_json(dump_plan_json(selected))
+    assert loaded == selected
+    assert loaded.shots[0].reason == baseline.shots[0].reason
+    assert loaded.shots[0].composition_reason == (
+        CompositionReason.MOVING_UNCHANGED
+        if policy == PlanningPolicy.AUTO
+        else CompositionReason.NO_USABLE_EYES
+    )
+    assert all(loaded.crop_at_frame(i) == baseline.crop_at_frame(i) for i in range(30))
+    assert loaded.shots[1].crop == baseline.shots[1].crop
+    assert loaded.shots[1].composition_reason == CompositionReason.ADJUSTED
+    assert {loaded.crop_at_frame(i).top for i in range(30, 35)} == {38}
+
+
 def test_auto_fallbacks_and_invalid_inputs(
     stand_up: tuple[Path, list[FaceObservation]],
     monkeypatch: pytest.MonkeyPatch,
@@ -265,6 +318,144 @@ def test_analysis_coordinate_inversion_handles_anamorphic_resize_and_letterbox()
     assert abs(float(d_right) - 300.0) <= 2.0
     assert abs(float(d_bottom) - 160.0) <= 2.0
     assert conf == Fraction(19, 20)
+
+
+@pytest.mark.parametrize(("sar", "scale", "padding"), [(1, 1, 0), (2, 2, 40)])
+def test_eye_evidence_stays_with_its_detection_across_gap_and_cut(
+    tmp_path: Path, sar: int, scale: int, padding: int
+) -> None:
+    clip = tmp_path / "eyes.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=s=160x160:r=10",
+        "-vf",
+        f"setsar={sar}",
+        "-frames:v",
+        "5",
+        "-c:v",
+        "ffv1",
+        str(clip),
+    )
+    first = RawDetection(
+        10, padding + 10, 40, padding + 30, 0.9, ((16, padding + 14), (26, padding + 17))
+    )
+    second = RawDetection(
+        70, padding + 20, 100, padding + 40, 0.8, ((76, padding + 23), (86, padding + 25))
+    )
+    missing = replace(first, eyes=None)
+    malformed = replace(
+        second, eyes=cast("tuple[tuple[float, float], tuple[float, float]]", ((1,), (2, 3)))
+    )
+    sequence = [[first, second], [], [malformed, first], [second, missing], [first, second]]
+
+    class Detector:
+        input_size = (160, 160)
+        calls = 0
+
+        def __init__(self, *, strip_eyes: bool) -> None:
+            self.strip_eyes = strip_eyes
+
+        def detect(self, canvas_bgr: NDArray[np.uint8]) -> Sequence[RawDetection]:
+            assert canvas_bgr.shape == (160, 160, 3)
+            items = sequence[self.calls]
+            self.calls += 1
+            return [replace(item, eyes=None) for item in items] if self.strip_eyes else items
+
+    class Cuts:
+        def detect_cuts(
+            self, frames_bgr: Iterable[NDArray[np.uint8]], *, frame_rate: Fraction, frame_count: int
+        ) -> tuple[tuple[int, int], ...]:
+            assert len(list(frames_bgr)) == frame_count == 5
+            assert frame_rate == 10
+            return ((0, 3), (3, 5))
+
+    with_eyes, without_eyes = Detector(strip_eyes=False), Detector(strip_eyes=True)
+    inspected = inspect_mkv_source(clip)
+    ranges, observations = analyze_video(inspected, face_detector=with_eyes, cut_detector=Cuts())
+    control_ranges, control = analyze_video(
+        inspected, face_detector=without_eyes, cut_detector=Cuts()
+    )
+    assert with_eyes.calls == without_eyes.calls == 5
+    assert ranges == control_ranges == ((0, 3), (3, 5))
+    assert [replace(observation, eyes=None) for observation in observations] == control
+    a = ((16 * scale, 14 * scale), (26 * scale, 17 * scale))
+    b = ((76 * scale, 23 * scale), (86 * scale, 25 * scale))
+    assert [(o.frame_index, o.track_id, o.eyes) for o in observations] == [
+        (0, 0, a),
+        (0, 1, b),
+        (2, 0, a),
+        (2, 1, None),
+        (3, 0, b),
+        (3, 1, None),
+        (4, 0, b),
+        (4, 1, a),
+    ]
+
+
+@pytest.mark.parametrize(
+    "eyes",
+    [
+        ((0, 4), (30, 30)),  # Padding.
+        ((-1, 30), (30, 30)),  # Out of frame.
+        ((10, float("nan")), (30, 30)),
+        ((float("inf"), 30), (30, 30)),
+        ((10, 30), (10, 30)),  # Coincident.
+        ((10, 57), (30, 30)),  # Implausibly low.
+        ((55, 30), (30, 30)),  # Outside box.
+    ],
+)
+def test_unusable_eye_pair_keeps_box(
+    tmp_path: Path, eyes: tuple[tuple[float, float], tuple[float, float]]
+) -> None:
+    clip = tmp_path / "one-frame.mkv"
+    _run_ffmpeg(
+        "-f", "lavfi", "-i", "color=s=80x40:r=10", "-frames:v", "1", "-c:v", "ffv1", str(clip)
+    )
+
+    class Detector:
+        input_size = (80, 80)
+
+        def detect(self, canvas_bgr: NDArray[np.uint8]) -> list[RawDetection]:
+            assert canvas_bgr.shape == (80, 80, 3)
+            return [RawDetection(4, 20, 50, 60, 0.9, eyes)]
+
+    _, observations = analyze_video(inspect_mkv_source(clip), face_detector=Detector())
+    assert observations == [
+        FaceObservation(0, 0, Fraction(4), Fraction(0), Fraction(50), Fraction(40), Fraction(9, 10))
+    ]
+
+    transform = make_analysis_transform(inspect_mkv_source(clip).source_geometry)
+    with pytest.raises(ValueError, match="NaN"):
+        invert_canvas_box(RawDetection(float("nan"), 20, 50, 60, 0.9, eyes), transform)
+
+
+def test_yunet_reads_eyes_and_box_from_same_inference_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = tmp_path / "stub.onnx"
+    model.touch()
+
+    class Backend:
+        calls = 0
+
+        def detect(self, canvas_bgr: NDArray[np.uint8]) -> tuple[int, NDArray[np.float64]]:
+            assert canvas_bgr.shape == (32, 32, 3)
+            self.calls += 1
+            return 1, np.array([[1, 2, 30, 27, 8, 9, 19, 11, 12, 14, 8, 21, 18, 22, 0.9]])
+
+    backend = Backend()
+
+    def create(*_args: object) -> Backend:
+        return backend
+
+    monkeypatch.setattr(cv2.FaceDetectorYN, "create", create)
+    detector = YuNetFaceDetector(model, (32, 32), expected_sha256=None)
+    assert detector.detect(np.zeros((32, 32, 3), dtype=np.uint8)) == [
+        RawDetection(1, 2, 31, 29, 0.9, ((8, 9), (19, 11)))
+    ]
+    assert backend.calls == 1
 
 
 def test_repeated_offline_cut_planning_and_missing_observations(tmp_path: Path) -> None:

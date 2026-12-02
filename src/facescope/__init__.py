@@ -23,6 +23,7 @@ from facescope.diagnostics import (
     draw_debug_overlay,
     render_comparison_frame,
     render_comparison_video,
+    render_composition_frame,
     render_four_path_frame,
 )
 from facescope.errors import (
@@ -38,11 +39,14 @@ from facescope.errors import (
     VerificationError,
 )
 from facescope.evaluation import (
+    CompositionComparison,
+    CompositionMetrics,
     CropComparison,
     PathComparison,
     PlanEvaluationReport,
     ShotComparison,
     ShotEvaluation,
+    compare_composition,
     compare_crop_paths,
     evaluate_crop_plan,
 )
@@ -68,6 +72,7 @@ from facescope.plan import (
     PLAN_SCHEMA_VERSION,
     AppliedRect,
     ClippedObservation,
+    CompositionReason,
     CropPlan,
     CropReason,
     GridSpec,
@@ -120,6 +125,9 @@ __all__ = [
     "ChapterInfo",
     "ClippedObservation",
     "ColorInterpretation",
+    "CompositionComparison",
+    "CompositionMetrics",
+    "CompositionReason",
     "ContainerStreamInfo",
     "CropComparison",
     "CropPlan",
@@ -163,6 +171,7 @@ __all__ = [
     "analyze_video",
     "associate_shot_tracks",
     "centered_crop_top",
+    "compare_composition",
     "compare_crop_paths",
     "compute_source_identity",
     "display_to_stored_x",
@@ -185,6 +194,7 @@ __all__ = [
     "prepare_canvas",
     "render_comparison_frame",
     "render_comparison_video",
+    "render_composition_frame",
     "render_four_path_frame",
     "replay_crop_plan",
     "retained_vertical_fraction",

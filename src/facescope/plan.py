@@ -26,7 +26,7 @@ from facescope.rationals import (
     require_strict_int,
 )
 
-PLAN_SCHEMA_VERSION: Final[int] = 2
+PLAN_SCHEMA_VERSION: Final[int] = 3
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -42,6 +42,15 @@ class PlanningPolicy(StrEnum):
 
     STATIC_ONLY = "static_only"
     AUTO = "auto"
+
+
+class CompositionReason(StrEnum):
+    """Outcome of comparing composition against the Phase 2 result."""
+
+    ADJUSTED = "adjusted"
+    MOVING_UNCHANGED = "moving_unchanged"
+    NO_USABLE_EYES = "no_usable_eyes"
+    NO_IMPROVEMENT = "no_improvement"
 
 
 class CropReason(StrEnum):
@@ -149,6 +158,7 @@ class ProtectedRegionEvidence:
     bottom: Fraction
     weight: Fraction
     confidence: Fraction
+    eye_midpoint_y: Fraction | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,15 +183,20 @@ class ShotPlan:
     protected_regions: tuple[ProtectedRegionEvidence, ...] = ()
     clipped_observations: tuple[ClippedObservation, ...] = ()
     applied_tops: tuple[int, ...] = ()
+    composition_reason: CompositionReason | None = None
+    composed_top: int | None = None
 
     def crop_at_frame(self, frame_index: int) -> AppliedRect:
         """Return the applied rectangle at a presentation frame in this validated shot."""
         index = require_non_negative_int(frame_index, field="frame_index")
         if not self.start_frame <= index < self.end_frame_exclusive:
             raise PlanValidationError(f"frame_index {index} outside shot range")
-        if not self.applied_tops:
+        if self.applied_tops:
+            top = Fraction(self.applied_tops[index - self.start_frame])
+        elif self.composed_top is not None:
+            top = Fraction(self.composed_top)
+        else:
             return self.crop
-        top = Fraction(self.applied_tops[index - self.start_frame])
         return AppliedRect(self.crop.left, top, self.crop.right, top + self.crop.height)
 
 
@@ -197,6 +212,7 @@ class CropPlan:
     shots: tuple[ShotPlan, ...]
     policy: PlanningPolicy = PlanningPolicy.STATIC_ONLY
     profile_id: str | None = None
+    composition_profile_id: str | None = None
 
     def shot_at_frame(self, frame_index: int) -> ShotPlan:
         """Find the shot containing a presentation frame in this validated plan."""
@@ -354,6 +370,7 @@ def _validate_shot(
     source_geom: SourceGeometry,
     crop_height: int,
     policy: PlanningPolicy,
+    composition_enabled: bool,
 ) -> int:
     prefix = f"shots[{index}]"
     start = require_non_negative_int(shot.start_frame, field=f"{prefix}.start_frame")
@@ -404,6 +421,23 @@ def _validate_shot(
     elif shot.applied_tops:
         raise PlanValidationError(f"{prefix}.applied_tops must be omitted for a static shot")
 
+    reason = cast(object, shot.composition_reason)
+    if composition_enabled:
+        if not isinstance(reason, CompositionReason):
+            raise PlanValidationError(f"{prefix}.composition_reason required for composition")
+        if dynamic != (reason == CompositionReason.MOVING_UNCHANGED):
+            raise PlanValidationError(f"{prefix}.composition_reason and strategy disagree")
+    elif reason is not None:
+        raise PlanValidationError(f"{prefix}.composition_reason requires composition profile")
+    if reason == CompositionReason.ADJUSTED:
+        field = f"{prefix}.composed_top"
+        top = require_strict_int(shot.composed_top, field=field)
+        if top not in legal_crop_tops(source_geom, crop_height) or top == shot.crop.top:
+            raise PlanValidationError(f"{field} must be a different legal aligned row")
+    elif shot.composed_top is not None:
+        raise PlanValidationError(f"{prefix}.composed_top requires an adjusted composition")
+
+    has_eyes = False
     for reg_idx, reg in enumerate(shot.protected_regions):
         reg_prefix = f"{prefix}.protected_regions[{reg_idx}]"
         f_idx = require_non_negative_int(reg.frame_index, field=f"{reg_prefix}.frame_index")
@@ -420,12 +454,22 @@ def _validate_shot(
             raise PlanValidationError(f"{reg_prefix} horizontal bounds out of display width")
         if r_top >= r_bottom or r_bottom > source_geom.display_height:
             raise PlanValidationError(f"{reg_prefix} vertical bounds out of display height")
+        if reg.eye_midpoint_y is not None:
+            field = f"{reg_prefix}.eye_midpoint_y"
+            eye_y = require_non_negative_rational(reg.eye_midpoint_y, field=field)
+            if not composition_enabled or not r_top <= eye_y < r_bottom:
+                raise PlanValidationError(f"{field} requires composition and must lie in the box")
+            has_eyes = True
         require_positive_rational(reg.weight, field=f"{reg_prefix}.weight")
         conf = require_positive_rational(reg.confidence, field=f"{reg_prefix}.confidence")
         if conf > 1:
             raise PlanValidationError(
                 f"{reg_prefix}.confidence must be <= 1, got {encode_rational(conf)}"
             )
+
+    if composition_enabled and not dynamic:
+        if has_eyes == (reason == CompositionReason.NO_USABLE_EYES):
+            raise PlanValidationError(f"{prefix}.composition_reason and eye evidence disagree")
 
     for clip_idx, clip in enumerate(shot.clipped_observations):
         clip_prefix = f"{prefix}.clipped_observations[{clip_idx}]"
@@ -488,6 +532,9 @@ def validate_crop_plan(plan: CropPlan) -> None:
     elif plan.profile_id is not None:
         raise PlanValidationError("profile_id must be omitted for static-only planning")
 
+    if plan.composition_profile_id is not None:
+        _validate_non_empty_token(plan.composition_profile_id, field="composition_profile_id")
+
     crop_height = select_crop_height(plan.source_geometry, plan.target.dar)
     expected_start = 0
     for idx, shot in enumerate(plan.shots):
@@ -498,6 +545,7 @@ def validate_crop_plan(plan: CropPlan) -> None:
             source_geom=plan.source_geometry,
             crop_height=crop_height,
             policy=plan.policy,
+            composition_enabled=plan.composition_profile_id is not None,
         )
 
     if expected_start != plan.source_geometry.frame_count:
@@ -561,6 +609,10 @@ def plan_to_dict(plan: CropPlan) -> dict[str, object]:
         }
         if shot.applied_tops:
             shot_dict["applied_tops"] = list(shot.applied_tops)
+        if shot.composition_reason is not None:
+            shot_dict["composition_reason"] = shot.composition_reason.value
+        if shot.composed_top is not None:
+            shot_dict["composed_top"] = shot.composed_top
         if shot.protected_regions:
             shot_dict["protected_regions"] = [
                 {
@@ -572,6 +624,11 @@ def plan_to_dict(plan: CropPlan) -> dict[str, object]:
                     "bottom": encode_rational(reg.bottom),
                     "weight": encode_rational(reg.weight),
                     "confidence": encode_rational(reg.confidence),
+                    **(
+                        {"eye_midpoint_y": encode_rational(reg.eye_midpoint_y)}
+                        if reg.eye_midpoint_y is not None
+                        else {}
+                    ),
                 }
                 for reg in shot.protected_regions
             ]
@@ -612,6 +669,8 @@ def plan_to_dict(plan: CropPlan) -> dict[str, object]:
     }
     if plan.profile_id is not None:
         payload["profile_id"] = plan.profile_id
+    if plan.composition_profile_id is not None:
+        payload["composition_profile_id"] = plan.composition_profile_id
     return payload
 
 
@@ -662,7 +721,9 @@ def _parse_protected_region(raw: object, *, field: str) -> ProtectedRegionEviden
     keys = frozenset(
         {"frame_index", "track_id", "left", "top", "right", "bottom", "weight", "confidence"}
     )
-    obj = _require_mapping(raw, field=field, allowed_keys=keys, required_keys=keys)
+    obj = _require_mapping(
+        raw, field=field, allowed_keys=keys | {"eye_midpoint_y"}, required_keys=keys
+    )
     return ProtectedRegionEvidence(
         frame_index=require_non_negative_int(obj["frame_index"], field=f"{field}.frame_index"),
         track_id=require_non_negative_int(obj["track_id"], field=f"{field}.track_id"),
@@ -672,6 +733,11 @@ def _parse_protected_region(raw: object, *, field: str) -> ProtectedRegionEviden
         bottom=require_positive_rational(obj["bottom"], field=f"{field}.bottom"),
         weight=require_positive_rational(obj["weight"], field=f"{field}.weight"),
         confidence=require_positive_rational(obj["confidence"], field=f"{field}.confidence"),
+        eye_midpoint_y=(
+            require_non_negative_rational(obj["eye_midpoint_y"], field=f"{field}.eye_midpoint_y")
+            if "eye_midpoint_y" in obj
+            else None
+        ),
     )
 
 
@@ -710,7 +776,10 @@ def plan_from_dict(raw: object) -> CropPlan:
         {"schema_version", "policy", "source", "stream", "source_geometry", "target", "shots"}
     )
     root = _require_mapping(
-        raw_root, field="plan", allowed_keys=root_keys | {"profile_id"}, required_keys=root_keys
+        raw_root,
+        field="plan",
+        allowed_keys=root_keys | {"profile_id", "composition_profile_id"},
+        required_keys=root_keys,
     )
     raw_policy = root["policy"]
     if not isinstance(raw_policy, str):
@@ -793,7 +862,13 @@ def plan_from_dict(raw: object) -> CropPlan:
     shots: list[ShotPlan] = []
     shot_req = frozenset({"start_frame", "end_frame_exclusive", "strategy", "crop", "reason"})
     shot_allowed = shot_req | frozenset(
-        {"protected_regions", "clipped_observations", "applied_tops"}
+        {
+            "protected_regions",
+            "clipped_observations",
+            "applied_tops",
+            "composition_reason",
+            "composed_top",
+        }
     )
     rect_keys = frozenset({"left", "top", "right", "bottom"})
     for idx, raw_shot in enumerate(raw_shots):
@@ -866,6 +941,22 @@ def plan_from_dict(raw: object) -> CropPlan:
                 for offset, top in enumerate(_require_list(s_obj["applied_tops"], field=field))
             )
 
+        composition_reason = None
+        if "composition_reason" in s_obj:
+            value = s_obj["composition_reason"]
+            if not isinstance(value, str):
+                raise PlanValidationError(f"{s_field}.composition_reason must be a string")
+            try:
+                composition_reason = CompositionReason(value)
+            except ValueError as exc:
+                raise PlanValidationError(
+                    f"{s_field}.composition_reason unknown: {value!r}"
+                ) from exc
+        composed_top = (
+            require_strict_int(s_obj["composed_top"], field=f"{s_field}.composed_top")
+            if "composed_top" in s_obj
+            else None
+        )
         shots.append(
             ShotPlan(
                 start_frame=require_non_negative_int(
@@ -880,6 +971,8 @@ def plan_from_dict(raw: object) -> CropPlan:
                 protected_regions=tuple(regions),
                 clipped_observations=tuple(clipped),
                 applied_tops=applied_tops,
+                composition_reason=composition_reason,
+                composed_top=composed_top,
             )
         )
 
@@ -892,6 +985,13 @@ def plan_from_dict(raw: object) -> CropPlan:
         shots=tuple(shots),
         policy=policy,
         profile_id=profile_id,
+        composition_profile_id=(
+            _validate_non_empty_token(
+                root["composition_profile_id"], field="composition_profile_id"
+            )
+            if "composition_profile_id" in root
+            else None
+        ),
     )
     validate_crop_plan(plan)
     return plan

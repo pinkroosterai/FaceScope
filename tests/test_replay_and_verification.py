@@ -18,9 +18,11 @@ from numpy.typing import NDArray
 import facescope.renderer as renderer
 from facescope import (
     AdaptiveCutDetector,
+    CompositionReason,
     CropPlan,
     CropReason,
     EncodingConfig,
+    FaceObservation,
     GridSpec,
     InspectedSource,
     PlanningPolicy,
@@ -312,8 +314,8 @@ def test_dynamic_replay_matches_independent_row_and_time_markers(
     expected_h = 90 * sar
     expected_w = 160 * sar
     moving_rows = (8, 8, 4, 0, 0, 0)
-    hold = 32
-    expected_rows = (*moving_rows, hold, hold, hold)
+    hold = 26  # Not congruent to either adjacent shot's row in the stripe pattern.
+    expected_rows = (*moving_rows, hold, hold, 8)
     # Two-row stripes distinguish adjacent legal crop rows. Each frame has a different luma code.
     source_rows = [
         ((np.arange(h) // 2 + i) % 4 * 40 + 24 + i).astype(np.uint8)
@@ -352,25 +354,41 @@ def test_dynamic_replay_matches_independent_row_and_time_markers(
         source_geometry=inspected.source_geometry,
         target_dar=Fraction(16, 9),
         output_grid=GridSpec(2, 2),
-        shot_ranges=((0, 6), (6, 9)),
-        observations=[],
+        shot_ranges=((0, 6), (6, 8), (8, 9)),
+        observations=[
+            FaceObservation(
+                6, 0, Fraction(60), Fraction(60), Fraction(90), Fraction(84), Fraction(1)
+            )
+        ],
     )
-    starting, ending = plan.shots
+    starting, fixed, ending = plan.shots
+    assert fixed.crop.top != hold
     assert starting.crop.top != moving_rows[0]
     plan = replace(
         plan,
         policy=PlanningPolicy.AUTO,
         profile_id="fixture-only",
+        composition_profile_id="fixture-composition",
         shots=(
             replace(
                 starting,
                 strategy=ShotStrategy.DYNAMIC,
                 reason=CropReason.MOTION_SELECTED,
                 applied_tops=moving_rows,
+                composition_reason=CompositionReason.MOVING_UNCHANGED,
+            ),
+            replace(
+                fixed,
+                composed_top=hold,
+                composition_reason=CompositionReason.ADJUSTED,
+                protected_regions=(
+                    replace(fixed.protected_regions[0], eye_midpoint_y=Fraction(68)),
+                ),
             ),
             replace(
                 ending,
-                crop=replace(ending.crop, top=Fraction(hold), bottom=Fraction(hold + expected_h)),
+                crop=replace(ending.crop, top=Fraction(8), bottom=Fraction(8 + expected_h)),
+                composition_reason=CompositionReason.NO_USABLE_EYES,
             ),
         ),
     )
@@ -392,7 +410,7 @@ def test_dynamic_replay_matches_independent_row_and_time_markers(
         assert decoded[i * frame_size : i * frame_size + plane] == expected.tobytes(), i
 
     def with_tops(tops: tuple[int, ...]) -> CropPlan:
-        return replace(plan, shots=(replace(plan.shots[0], applied_tops=tops), plan.shots[1]))
+        return replace(plan, shots=(replace(plan.shots[0], applied_tops=tops), *plan.shots[1:]))
 
     shifted = with_tops((8, 8, 6, 0, 0, 0))
     late = with_tops((8, 8, 8, 4, 0, 0))
@@ -405,7 +423,11 @@ def test_dynamic_replay_matches_independent_row_and_time_markers(
         original_schedule = renderer._sendcmd_script  # pyright: ignore[reportPrivateUsage]
 
         def late_schedule(_plan: CropPlan, facts: InspectedSource) -> str:
-            return original_schedule(late, facts)
+            schedule = original_schedule(plan, facts)
+            cut = round((facts.frame_pts_times[5] + facts.frame_pts_times[6]) * 500_000)
+            late_cut = round((facts.frame_pts_times[6] + facts.frame_pts_times[7]) * 500_000)
+            assert f"{cut}us crop y {hold};" in schedule
+            return schedule.replace(f"{cut}us crop y {hold};", f"{late_cut}us crop y {hold};")
 
         monkeypatch.setattr(renderer, "_sendcmd_script", late_schedule)
         with pytest.raises(VerificationError, match="picture_markers"):

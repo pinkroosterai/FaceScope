@@ -14,7 +14,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from facescope.analysis import iter_decoded_bgr_frames
-from facescope.errors import RenderError
+from facescope.errors import PlanValidationError, RenderError
 from facescope.evaluation import COMPARISON_LABELS, comparison_paths
 from facescope.geometry import centered_crop_top, select_crop_height
 from facescope.inspection import inspect_mkv_source
@@ -225,6 +225,35 @@ def render_four_path_frame(
     return _four_path_panel(frame_bgr, frame_index, plan, shot, comparison_paths(plan, shot))
 
 
+def render_composition_frame(
+    frame_bgr: NDArray[np.uint8], *, frame_index: int, plan: CropPlan
+) -> NDArray[np.uint8]:
+    """Show the actual Phase 2 and composition placements on one presentation frame."""
+    if plan.composition_profile_id is None:
+        raise PlanValidationError("Composition comparison requires a composition plan")
+    shot = plan.shot_at_frame(frame_index)
+    selected = int(shot.crop_at_frame(frame_index).top)
+    baseline = selected if shot.applied_tops else int(shot.crop.top)
+    height = plan.target.output_height
+    width = plan.target.output_width
+    panels: list[NDArray[np.uint8]] = []
+    for label, top in (("Phase 2", baseline), ("Composition", selected)):
+        crop = frame_bgr[top : top + int(shot.crop.height)]
+        panel = cv2.resize(crop, (width, height), interpolation=cv2.INTER_AREA)
+        cv2.putText(
+            panel,
+            f"{label} | frame {frame_index} | y={top}",
+            (8, 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+        panels.append(cast(NDArray[np.uint8], panel))
+    return np.hstack(panels)
+
+
 def render_comparison_video(
     plan: CropPlan,
     source_path: str | os.PathLike[str],
@@ -233,11 +262,15 @@ def render_comparison_video(
     preset: str = "ultrafast",
     crf: int = 18,
     four_paths: bool = False,
+    composition_pair: bool = False,
 ) -> Path:
     """Render a synchronized comparison at nominal frame rate, separate from clean replay."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
         raise RenderError("Missing 'ffmpeg' on PATH")
+
+    if composition_pair and (four_paths or plan.composition_profile_id is None):
+        raise PlanValidationError("Composition pair requires a composition plan and no four_paths")
 
     src = Path(source_path)
     dest = Path(destination_path)
@@ -267,6 +300,8 @@ def render_comparison_video(
 
         def panel_for(frame: NDArray[np.uint8], index: int) -> NDArray[np.uint8]:
             nonlocal shot_index
+            if composition_pair:
+                return render_composition_frame(frame, frame_index=index, plan=plan)
             if not four_paths:
                 return render_comparison_frame(frame, frame_index=index, plan=plan)
             if index >= plan.shots[shot_index].end_frame_exclusive:
