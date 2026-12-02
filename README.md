@@ -1,50 +1,58 @@
 # FaceScope
 
-FaceScope is a command-line tool and Python library that reframes narrow video
-as widescreen without stretching it. It detects faces with CPU YuNet and chooses
-one fixed vertical crop per shot, accounting for non-square source pixels. The
-CLI converts a video in one command; the Python API can also save a crop plan
-and replay it later without the model.
+**Reframe narrow video to widescreen without stretching it.** FaceScope uses
+face detections to choose where to crop each shot instead of cropping every shot
+through the center. It runs locally on CPU, accounts for non-square source
+pixels, and verifies the output before writing it to its final path.
+
+[Quickstart](#install) · [Python API](#use-from-python) ·
+[Supported media](#supported-media-and-limitations) · [MIT license](LICENSE)
 
 ## Fixed center crop vs. FaceScope
 
-[Download the 8-second comparison (MP4)](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/center-vs-facescope.mp4) ·
-[Upper-edge comparison still (PNG)](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/upper-edge-comparison.png) ·
+https://github.com/user-attachments/assets/1a03e1df-6696-4799-b2c7-ff49b0c28453
+
+*8 seconds, no audio. The left panel shows the source and both crop outlines;
+the right panels show each output in sync with the source.*
+
+Both outputs use the same frames and the same 640 × 360 crop. In the first shot,
+the center crop cuts into the detected face box on all 96 frames. FaceScope moves
+that shot's crop up and keeps the full box in frame, without moving the crop
+during the shot. In the second shot, the subject is centered, so the two crops
+match. These are synthetic examples; the box measures what the detector sees, not
+the entire head. Neither crop can recover hair already cut off by the source.
+
+<details>
+<summary>View the annotated still and download the demo</summary>
+
+![Upper-edge shot: the source shows two crop outlines. The fixed center crop cuts through the detected face box; the FaceScope crop retains it.](https://github.com/user-attachments/assets/b961e569-d6b7-4961-85e4-da7263c4f385)
+
+[MP4 download](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/center-vs-facescope.mp4) ·
+[Upper-edge still (PNG)](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/upper-edge-comparison.png) ·
 [Centered control still (PNG)](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/centered-comparison.png)
 
-The controlled demo uses two original, synthetic 4:3 shots. All panels use the
-same source frames. The source panel shows YuNet's actual detected face box, a
-dashed center crop and FaceScope's solid applied crop. The outputs use the same
-640 × 360 crop size.
-
-| Shot | Fixed center | FaceScope default |
-| --- | --- | --- |
-| Upper-edge subject | Row 60 clips the detected face box on all 96 frames. | Row 14 retains the entire detected box on all 96 frames. |
-| Stationary centered control | Row 60 retains the entire detected box. | Same crop and result. |
-
-This shows how a shot-aware fixed crop can help without adding camera motion.
-The upper-edge source already cuts off the very top of the hair; no crop can
-recover it. Face boxes aren't head outlines, and track labels and weights are not
-identities or active-speaker predictions.
+</details>
 
 ## Install
 
-The verified baseline is Linux x86-64 with glibc, CPython 3.12–3.14 and Ubuntu
-FFmpeg/FFprobe 6.1.1 on `PATH` with `libx264`. Other builds and platforms are
-untested. No GPU is required.
+You need [uv](https://docs.astral.sh/uv/), CPython 3.12–3.14, and `ffmpeg` and
+`ffprobe` on `PATH`. The tested baseline is Linux x86-64 with glibc and Ubuntu
+FFmpeg 6.1.1 with `libx264`.
 
-Install from a built wheel or source distribution in a virtual environment:
+**1. Build and install from the repository root.**
 
 ```bash
+uv build
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python /absolute/path/to/facescope-0.1.0-py3-none-any.whl
+uv pip install --python .venv/bin/python dist/facescope-0.1.0-py3-none-any.whl
+source .venv/bin/activate
 ```
 
-Substitute `facescope-0.1.0.tar.gz` to install from the source distribution. If
-starting from a checkout, run `uv build` to produce the two files in `dist/`.
+Already have a wheel or source distribution? Use its path in `uv pip install`
+and skip `uv build`.
 
-For **planning**, download the pinned YuNet weights; FaceScope does not download
-or bundle them. **Replay** does not need them.
+**2. Download and verify the pinned YuNet weights.** The model is not bundled or
+fetched automatically.
 
 ```bash
 mkdir -p models
@@ -55,23 +63,21 @@ printf '%s  %s\n' \
   models/face_detection_yunet_2023mar.onnx | sha256sum --check
 ```
 
-## Convert a 16:9 video from the terminal
-
-After installing FaceScope and downloading the pinned model, activate the
-virtual environment and convert a supported local Matroska video:
+**3. Convert a clip.** Replace `clip.mkv` with your source. Pick a new output
+name in an existing writable directory on a filesystem that supports hard links.
 
 ```bash
-source .venv/bin/activate
 facescope clip.mkv wide.mkv --model models/face_detection_yunet_2023mar.onnx
 ```
 
-The command writes a verified 16:9 Matroska video without saving a crop plan.
-Choose an unused output path in an existing writable directory on a filesystem
-that supports hard links. FaceScope never overwrites an existing destination.
-On success, stdout contains only the output path; progress and errors go to
-stderr. Run `facescope --help` for inputs and exit statuses.
+The CLI produces a verified 16:9 Matroska file without saving a crop plan. It
+never overwrites a destination. On success it prints only the output path to
+stdout; progress and errors go to stderr. Run `facescope --help` for details.
 
-## Plan and render a 16:9 video in Python
+## Use from Python
+
+Use the library when you want to inspect a plan, change how a shot is framed,
+or save the plan and replay it later on the same input without the detector.
 
 ```python
 from pathlib import Path
@@ -84,33 +90,33 @@ replay = replay_crop_plan(planning.plan, source, Path("clip-16x9.mkv"))
 assert replay.verification is not None and replay.verification.passed
 ```
 
-The default keeps the crop fixed within each detected shot and centers it when
-no faces are detected. Opt in with `policy=PlanningPolicy.AUTO` to allow bounded
-vertical movement when the candidate beats FaceScope's best static crop on face
-retention and passes the motion and clipping checks. It does not always move.
+By default, the crop is fixed within each detected shot and centered when no
+faces are detected. The Python API can also [save plans and opt into bounded crop
+movement](docs/USAGE.md). Unlike the CLI, Python replay can replace an existing
+destination after successful verification.
 
 ## Supported media and limitations
 
-- Use progressive, constant-frame-rate SDR Matroska (`.mkv`) with one moving
-  video stream. Rotation, interlace, variable cadence and HDR are not supported.
-  The target must not be narrower than the source's display aspect ratio.
-- Planning and replay cap source/analysis/output rasters at 1920 pixels per side
-  and 2,073,600 pixels total, video at 180,000 decoded frames, and each FFprobe
-  metadata response at 96 MiB. Decoded pixels are streamed; timing and face
-  evidence can still grow with video length. These are not runtime or memory
-  guarantees.
-- Detection and cut boundaries can be wrong or missing. FaceScope cannot
-  recover pixels outside the source or guarantee that all faces fit the crop.
-  Inspect the result, especially with groups and missed cuts.
-- Replay re-encodes the video and copies supported non-video streams. Default
-  verification checks frame timing, crop alignment through decoded luma, and
-  copied-stream payload and timing. It does not fix pre-existing lip sync or
-  guarantee visual composition.
-- Use trusted local files. Python replay may overwrite an existing destination **after
-  successful verification**; it rejects the source itself as the destination.
-  Saved plans include source fingerprints, timing and face-derived geometry.
+- **Input:** trusted local `.mkv` files with one moving video stream. Use
+  progressive, constant-frame-rate SDR video. Rotation, interlace, variable
+  cadence, and HDR are not supported. The target must not be narrower than the
+  source's display aspect ratio.
+- **Limits:** 1,920 pixels per side and 2,073,600 pixels per frame for source,
+  analysis, and output; 180,000 decoded video frames; 96 MiB per FFprobe metadata
+  response. Decoded pixels are streamed; timing and face evidence can still grow
+  with video length.
+- **Framing:** missed detections and cuts can affect the result. FaceScope does
+  not identify people or infer who is speaking, and not every group fits into a
+  widescreen crop. Review the output before using it.
+- **Verification:** FaceScope re-encodes the video and copies supported non-video
+  streams. Default checks cover frame timing, crop alignment through decoded
+  luma, and copied-stream payload and timing. They do not repair existing A/V
+  sync issues. Saved plans contain source fingerprints and face-derived geometry.
 
-See the [CLI and Python usage guide](docs/USAGE.md),
-[developer and release checks](docs/RELEASE_CHECKS.md), and
-[third-party and model notices](LICENSES.md). FaceScope itself is available under
-[the MIT license](LICENSE).
+## Documentation and development
+
+- [Usage and troubleshooting](docs/USAGE.md) — CLI errors, save-and-replay,
+  framing policies, and diagnostic previews.
+- [Development and release checks](docs/RELEASE_CHECKS.md) — local tests, builds,
+  and real-model checks for installed artifacts.
+- [MIT license](LICENSE) and [third-party and model notices](LICENSES.md).
