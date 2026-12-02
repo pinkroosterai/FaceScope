@@ -1,11 +1,10 @@
 # FaceScope
 
-FaceScope is a Python library and command-line tool that reframes narrow video as widescreen without
-stretching the picture. Instead of cutting the same amount from the top and
-bottom throughout a video, it detects faces with CPU YuNet and chooses a fixed
-vertical crop for each shot. It uses display aspect ratio, so non-square source
-pixels are taken into account. Planning and rendering are separate: save a
-crop plan once and replay it without the face model.
+FaceScope is a command-line tool and Python library that reframes narrow video
+as widescreen without stretching it. It detects faces with CPU YuNet and chooses
+one fixed vertical crop per shot, accounting for non-square source pixels. The
+CLI converts a video in one command; the Python API can also save a crop plan
+and replay it later without the model.
 
 ## Fixed center crop vs. FaceScope
 
@@ -54,16 +53,19 @@ printf '%s  %s\n' \
 
 ## Convert a 16:9 video from the terminal
 
-With the virtual environment on `PATH`, run:
+After installing FaceScope and downloading the pinned model, activate the
+virtual environment and convert a supported local Matroska video:
 
 ```bash
+source .venv/bin/activate
 facescope clip.mkv wide.mkv --model models/face_detection_yunet_2023mar.onnx
 ```
 
-FaceScope plans, renders and verifies the video in one command without saving a
-crop plan. Choose a new output name in an existing writable directory on a
-filesystem that supports hard links. The command never overwrites an existing
-file. Run `facescope --help` for inputs and exit statuses.
+The command writes a verified 16:9 Matroska video without saving a crop plan.
+Choose an unused output path in an existing writable directory on a filesystem
+that supports hard links. FaceScope never overwrites an existing destination.
+On success, stdout contains only the output path; progress and errors go to
+stderr. Run `facescope --help` for inputs and exit statuses.
 
 ## Plan and render a 16:9 video in Python
 
