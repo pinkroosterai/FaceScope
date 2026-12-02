@@ -11,6 +11,7 @@ from fractions import Fraction
 from typing import cast
 
 from facescope._limits import check_media_raster
+from facescope._normalization import normalized_media
 from facescope.analysis import (
     YUNET_MODEL_SHA256,
     CutDetector,
@@ -20,9 +21,10 @@ from facescope.analysis import (
 )
 from facescope.errors import InvalidCandidateError, PlanValidationError, SolverError
 from facescope.geometry import output_pixel_format, select_output_raster
-from facescope.inspection import InspectedSource, inspect_mkv_source
+from facescope.inspection import InspectedSource, detect_active_columns, inspect_standalone_source
 from facescope.motion import DEFAULT_MOTION_PROFILE, MotionProfile
 from facescope.plan import (
+    ACTIVE_BOUNDS_SCHEMA_VERSION,
     PLAN_SCHEMA_VERSION,
     CropPlan,
     CropReason,
@@ -188,6 +190,7 @@ def plan_video(
     strict: bool = False,
     composition: bool = False,
     refine_motion: bool = False,
+    detect_pillarbox: bool = False,
     max_frames: int | None = None,
     progress: Callable[[ProgressEvent], None] | None = None,
     cancel: Callable[[], bool] | None = None,
@@ -210,12 +213,28 @@ def plan_video(
         raise PlanValidationError("refine_motion must be a bool")
     if refine_motion and policy != PlanningPolicy.AUTO:
         raise PlanValidationError("refine_motion requires AUTO policy")
+    if not isinstance(cast(object, detect_pillarbox), bool):
+        raise PlanValidationError("detect_pillarbox must be a bool")
     resolved_grid = GridSpec(x_step=2, y_step=2) if output_grid is None else output_grid
     output_pixel_format(resolved_grid)
     control = ExecutionControl(progress, cancel)
     control.report(ProgressEvent(ProgressStage.PROBING))
     check = None if cancel is None else control.check
-    inspected = inspect_mkv_source(source_path, max_frames=max_frames, check=check)
+    inspected = inspect_standalone_source(source_path, max_frames=max_frames, check=check)
+    # Stream copy is verified before planning; equivalent decoded frames come from the original.
+    with normalized_media(inspected, max_frames=max_frames, control=control):
+        pass
+    if detect_pillarbox:
+        active = detect_active_columns(inspected, check=check)
+        if active is not None:
+            inspected = replace(
+                inspected,
+                source_geometry=replace(
+                    inspected.source_geometry,
+                    active_x=active.x,
+                    active_width=active.width,
+                ),
+            )
     target = select_output_raster(inspected.source_geometry, target_dar, resolved_grid)
     check_media_raster(
         target.output_width, target.output_height, label="Output raster", error=PlanValidationError
@@ -260,7 +279,11 @@ def plan_video(
 
     started = time.perf_counter()
     plan = CropPlan(
-        schema_version=PLAN_SCHEMA_VERSION,
+        schema_version=(
+            PLAN_SCHEMA_VERSION
+            if inspected.source_geometry.active_width is None
+            else ACTIVE_BOUNDS_SCHEMA_VERSION
+        ),
         source=inspected.source_identity,
         stream=inspected.stream_identity,
         source_geometry=inspected.source_geometry,

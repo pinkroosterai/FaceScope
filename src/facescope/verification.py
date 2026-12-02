@@ -82,15 +82,23 @@ def _stream_hashes(
 
 
 def _packet_inventory(
-    ffprobe_bin: str, media_path: Path, stream_index: int, *, check: Callable[[], None] | None
-) -> Generator[tuple[Fraction | None, str]]:
+    ffprobe_bin: str,
+    media_path: Path,
+    stream_index: int,
+    *,
+    check: Callable[[], None] | None,
+    cross_container: bool,
+) -> Generator[tuple[Fraction | None, str, Fraction | None, tuple[tuple[str, str], ...]]]:
+    entries = "packet=pts_time,size"
+    if cross_container:
+        entries += ",duration_time:packet_side_data=side_data_type,skip_samples,discard_padding"
     records = _probe_records(
         ffprobe_bin,
         [
             "-select_streams",
             str(stream_index),
             "-show_entries",
-            "packet=pts_time,size",
+            entries,
             str(media_path),
         ],
         section="packets",
@@ -99,7 +107,66 @@ def _packet_inventory(
     )
     with closing(records):
         for pkt in records:
-            yield _parse_optional_time(pkt.get("pts_time")), str(pkt.get("size", ""))
+            trim: list[tuple[str, str]] = []
+            side_data = pkt.get("side_data_list")
+            if isinstance(side_data, list):
+                for item in cast(list[object], side_data):
+                    if not isinstance(item, Mapping):
+                        continue
+                    side = cast(Mapping[str, object], item)
+                    if side.get("side_data_type") == "Skip Samples":
+                        skip = str(side.get("skip_samples", "0"))
+                        padding = str(side.get("discard_padding", "0"))
+                        if (skip, padding) != ("0", "0"):
+                            trim.append((skip, padding))
+            yield (
+                _parse_optional_time(pkt.get("pts_time")),
+                str(pkt.get("size", "")),
+                _parse_optional_time(pkt.get("duration_time")),
+                tuple(trim),
+            )
+
+
+def _packets_match(
+    ffprobe_bin: str,
+    source: Path,
+    source_index: int,
+    output: Path,
+    output_index: int,
+    *,
+    tolerance: Fraction,
+    check: Callable[[], None] | None,
+    cross_container: bool = False,
+) -> bool:
+    expected = _packet_inventory(
+        ffprobe_bin, source, source_index, check=check, cross_container=cross_container
+    )
+    actual = _packet_inventory(
+        ffprobe_bin, output, output_index, check=check, cross_container=cross_container
+    )
+    matched = True
+    with closing(expected), closing(actual):
+        for a, b in zip_longest(expected, actual):
+            if a is None or b is None:
+                matched = False
+                continue
+            src_pts, src_size, src_duration, src_trim = a
+            out_pts, out_size, out_duration, out_trim = b
+            if (
+                not src_size
+                or src_size != out_size
+                or src_pts is None
+                or out_pts is None
+                or abs(src_pts - out_pts) > tolerance
+                or src_trim != out_trim
+                or (
+                    src_duration is not None
+                    and out_duration is not None
+                    and abs(src_duration - out_duration) > tolerance
+                )
+            ):
+                matched = False
+    return matched
 
 
 def _attachment_hashes(
@@ -294,7 +361,9 @@ def verify_rendered_output(
     out_video_index = int(cast(int, out_video["index"]))
 
     checks: list[VerificationCheck] = []
-    tolerance = max(inspected.time_base, Fraction(1, 1000))
+    tolerance = Fraction(1, 1000)
+    if inspected.container == "matroska":
+        tolerance = max(inspected.time_base, tolerance)
 
     # 1. Raster, SAR=1:1, exact target DAR, and pixel format
     out_w = out_video.get("width")
@@ -390,27 +459,16 @@ def verify_rendered_output(
         )
         pkt_bad: list[int] = []
         for pos, src_idx in other_pairs:
-            src_pkts = _packet_inventory(ffprobe_bin, inspected.path, src_idx, check=check)
-            out_pkts = _packet_inventory(
-                ffprobe_bin, out, out_streams[pos].stream_index, check=check
-            )
-            matched = True
-            with closing(src_pkts), closing(out_pkts):
-                for a, b in zip_longest(src_pkts, out_pkts):
-                    if a is None or b is None:
-                        matched = False
-                        continue
-                    src_pts, src_size = a
-                    out_pts, out_size = b
-                    if (
-                        not src_size
-                        or src_size != out_size
-                        or src_pts is None
-                        or out_pts is None
-                        or abs(src_pts - out_pts) > tolerance
-                    ):
-                        matched = False
-            if not matched:
+            if not _packets_match(
+                ffprobe_bin,
+                inspected.path,
+                src_idx,
+                out,
+                out_streams[pos].stream_index,
+                tolerance=tolerance,
+                check=check,
+                cross_container=inspected.container != "matroska",
+            ):
                 pkt_bad.append(pos)
         checks.append(
             VerificationCheck(
@@ -466,6 +524,7 @@ def verify_rendered_output(
             inspected.source_geometry.frame_count,
             check=check,
         )
+        left, right = plan.source_geometry.active_columns
         worst_err = 0.0
         worst_frame = -1
         with closing(src_frames), closing(out_frames):
@@ -473,7 +532,7 @@ def verify_rendered_output(
                 crop = plan.crop_at_frame(idx)
                 top = int(crop.top)
                 bottom = int(crop.bottom)
-                cropped = src_luma[top:bottom, :]
+                cropped = src_luma[top:bottom, left:right]
                 expected = cv2.resize(
                     cropped,
                     (plan.target.output_width, plan.target.output_height),

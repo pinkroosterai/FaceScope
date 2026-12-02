@@ -50,10 +50,10 @@ def select_output_raster(
     dar = require_positive_rational(target_dar, field="target_dar")
     if output_grid.x_step <= 0 or output_grid.y_step <= 0:
         raise PlanValidationError("output_grid steps must be > 0")
-    if dar < source_geometry.dar:
+    if dar < source_geometry.active_dar:
         raise PlanValidationError(
             f"target_dar ({encode_rational(dar)}) cannot be narrower than "
-            f"source DAR ({encode_rational(source_geometry.dar)})"
+            f"source DAR ({encode_rational(source_geometry.active_dar)})"
         )
 
     p = dar.numerator
@@ -65,7 +65,7 @@ def select_output_raster(
     w_step = k_step * p
     h_step = k_step * q
 
-    display_w = source_geometry.display_width
+    display_w = source_geometry.active_display_width
     m_floor = max(1, int(display_w // w_step))
     candidates = [m_floor]
     if m_floor * w_step < display_w:
@@ -86,16 +86,16 @@ def select_output_raster(
 def select_crop_height(source_geometry: SourceGeometry, target_dar: Fraction) -> int:
     """Select the nearest chroma-aligned source crop height (taller on exact tie)."""
     dar = require_positive_rational(target_dar, field="target_dar")
-    if dar < source_geometry.dar:
+    if dar < source_geometry.active_dar:
         raise PlanValidationError(
             f"target_dar ({encode_rational(dar)}) cannot be narrower than "
-            f"source DAR ({encode_rational(source_geometry.dar)})"
+            f"source DAR ({encode_rational(source_geometry.active_dar)})"
         )
-    if dar == source_geometry.dar:
+    if dar == source_geometry.active_dar:
         return source_geometry.stored_height
 
     y_step = source_geometry.grid.y_step
-    ideal_height = source_geometry.display_width / dar
+    ideal_height = source_geometry.active_display_width / dar
     step_count = int(ideal_height // y_step)
     candidates: list[int] = []
     for candidate in (step_count * y_step, (step_count + 1) * y_step):

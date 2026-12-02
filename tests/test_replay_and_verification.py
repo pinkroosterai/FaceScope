@@ -6,6 +6,7 @@ import hashlib
 import json
 import socket
 import subprocess
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from fractions import Fraction
@@ -29,10 +30,12 @@ from facescope import (
     InspectionError,
     PlanningPolicy,
     PlanValidationError,
+    ProbeStatus,
     ProgressEvent,
     ProgressStage,
     RawDetection,
     RefinementReason,
+    RemuxError,
     ShotStrategy,
     SourceMismatchError,
     VerificationError,
@@ -42,6 +45,7 @@ from facescope import (
     plan_static_shots,
     plan_video,
     preflight_replay_capabilities,
+    probe_media,
     replay_crop_plan,
     verify_rendered_output,
 )
@@ -120,6 +124,151 @@ def test_public_stage_hooks_and_atomic_cancel(tmp_path: Path) -> None:
         replay_crop_plan(plan, source, dest, progress=fail)
     assert dest.read_bytes() == sentinel
     assert not list(tmp_path.glob(".out.mkv.*.tmp.mkv"))
+
+
+@pytest.mark.parametrize(
+    ("container", "video_codec", "audio_codec"),
+    [("mp4", "libx264", "alac"), ("avi", "mpeg4", "pcm_s16le")],
+)
+def test_verified_normalization_replays_original_with_copied_audio(
+    tmp_path: Path, container: str, video_codec: str, audio_codec: str
+) -> None:
+    source = tmp_path / f"source.{container}"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=128x128:r=25:d=0.48",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=r=48000:d=0.48",
+        "-c:v",
+        video_codec,
+        "-bf",
+        "0",
+        "-c:a",
+        audio_codec,
+        str(source),
+    )
+    before = source.read_bytes()
+    events: list[ProgressEvent] = []
+    result = plan_video(source, face_detector=_MarkerDetector((128, 128)), progress=events.append)
+    assert result.inspected.path == source and result.inspected.container == container
+    assert result.plan.source.content_sha256 == f"sha256:{hashlib.sha256(before).hexdigest()}"
+    plan = load_plan_json(dump_plan_json(result.plan))
+    assert ProgressStage.REMUX in {event.stage for event in events}
+    events.clear()
+
+    dest = tmp_path / "out.mkv"
+    replay = replay_crop_plan(plan, source, dest, progress=events.append)
+    assert replay.verification is not None and replay.verification.passed
+    assert {"copied_streams", "copied_packet_timing"} <= {
+        check.name for check in replay.verification.checks
+    }
+    assert ProgressStage.REMUX in {event.stage for event in events}
+    assert source.read_bytes() == before
+    assert probe_media(dest, sample_pillarbox=False).status != ProbeStatus.ALREADY_PROCESSED
+
+    source.write_bytes(before + b"changed")
+    with pytest.raises(SourceMismatchError):
+        replay_crop_plan(plan, source, dest)
+
+
+def test_remux_rejects_lost_audio_trimming_and_cleans_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / "primed.mp4"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=128x128:r=25:d=0.48",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=r=48000:d=0.48",
+        "-c:v",
+        "libx264",
+        "-bf",
+        "0",
+        "-c:a",
+        "aac",
+        str(source),
+    )
+    with pytest.raises(RemuxError, match="sample trimming differs"):
+        plan_video(source, face_detector=_MarkerDetector((128, 128)))
+    assert not list(tmp_path.glob("facescope-remux-*"))
+
+
+def test_remux_cancellation_removes_candidate_and_preserves_dest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / "source.mp4"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=128x128:r=25:d=0.48",
+        "-c:v",
+        "libx264",
+        "-bf",
+        "0",
+        str(source),
+    )
+    plan = plan_video(source, face_detector=_MarkerDetector((128, 128)), detect_pillarbox=True).plan
+    assert plan.schema_version == 4 and plan.source_geometry.active_width is None
+    assert not list(tmp_path.glob("facescope-remux-*"))
+    dest = tmp_path / "out.mkv"
+    dest.write_bytes(b"existing")
+    with pytest.raises(CancelledError):
+        replay_crop_plan(
+            plan,
+            source,
+            dest,
+            cancel=lambda: any(tmp_path.glob("facescope-remux-*/normalized.mkv")),
+        )
+    assert dest.read_bytes() == b"existing"
+    assert not list(tmp_path.glob("facescope-remux-*"))
+
+
+def test_opt_in_pillarbox_replays_anamorphic_off_center_geometry(tmp_path: Path) -> None:
+    source = tmp_path / "pillar.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=116x144:r=25:d=2",
+        "-vf",
+        "pad=160:144:20:0,setsar=8/5",
+        "-c:v",
+        "ffv1",
+        str(source),
+    )
+    detector = _MarkerDetector((192, 144))
+    native = plan_video(source, face_detector=detector).plan
+    assert native.schema_version == 4 and native.source_geometry.active_width is None
+    plan = plan_video(source, face_detector=detector, detect_pillarbox=True).plan
+    assert plan.schema_version == 5
+    assert plan.source_geometry.active_columns == (20, 136)
+    assert plan.source_geometry.dar == Fraction(16, 9)
+    assert plan.target.output_width == 192 and plan.target.output_height == 108
+    crop = plan.crop_at_frame(0)
+    assert crop.left == 32 and crop.right == Fraction(1088, 5)
+    assert load_plan_json(dump_plan_json(plan)) == plan
+    unaligned = replace(plan, source_geometry=replace(plan.source_geometry, active_x=21))
+    with pytest.raises(PlanValidationError, match="aligned source range"):
+        dump_plan_json(unaligned)
+
+    dest = tmp_path / "out.mkv"
+    result = replay_crop_plan(plan, source, dest, processed_tag="REMASTERARR_PROCESSED")
+    assert result.verification is not None and result.verification.passed
+    assert (
+        probe_media(dest, processed_tag="remasterarr_processed", sample_pillarbox=False).status
+        == ProbeStatus.ALREADY_PROCESSED
+    )
 
 
 def _build_rich_cut_offset_fixture(tmp_path: Path) -> Path:

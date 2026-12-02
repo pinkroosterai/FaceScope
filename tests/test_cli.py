@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from facescope import ProbeStatus, probe_media
 from facescope.cli import main
 
 # Replace only the detector (not planning, rendering, or verification) for the
@@ -77,7 +78,8 @@ def test_parse_rejects_bad_syntax_without_media_work(
     assert "planning crop" not in captured.err
     _plain(captured.err)
     if not args:
-        assert len(captured.err.splitlines()) == 2 and "--help" in captured.err
+        assert len(captured.err.splitlines()) <= 3
+        assert "SOURCE DESTINATION" in captured.err and "--help" in captured.err
 
 
 def test_help_has_prerequisites_status_and_example(
@@ -94,6 +96,7 @@ def test_help_has_prerequisites_status_and_example(
     assert "SOURCE DESTINATION" in captured.out
     assert "facescope clip.mkv wide.mkv --model" in captured.out
     assert "FFmpeg and FFprobe" in captured.out and "YuNet weights" in captured.out
+    assert "--detect-pillarbox" in captured.out and "--processed-tag KEY" in captured.out
     assert "0 success, 2 invalid invocation, 1 operation failed" in captured.out
 
 
@@ -130,13 +133,25 @@ def _args(media: tuple[Path, Path, Path]) -> tuple[str, str, str, str]:
     return str(source), str(destination), "--model", str(model)
 
 
+def test_cli_writes_only_explicit_processed_marker(media: tuple[Path, Path, Path]) -> None:
+    result = _run(*_args(media), "--processed-tag", "REMASTERARR_PROCESSED", mode="normal")
+    _, dest, _ = media
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{dest}\n"
+    assert (
+        probe_media(dest, processed_tag="REMASTERARR_PROCESSED", sample_pillarbox=False).status
+        == ProbeStatus.ALREADY_PROCESSED
+    )
+    assert probe_media(dest, sample_pillarbox=False).status != ProbeStatus.ALREADY_PROCESSED
+
+
 @pytest.mark.parametrize(
     ("case", "diagnostic", "hint"),
     [
         ("tools", "missing ffmpeg, ffprobe on PATH", "Install the supported FFmpeg"),
         ("model", "SHA-256 mismatch", "Check the video and the pinned YuNet weights"),
         ("model_path", "cannot read model", "Provision the pinned YuNet weights"),
-        ("source", "cannot inspect source", "use supported SDR Matroska media"),
+        ("source", "cannot inspect source", "use supported SDR video"),
         ("parent", "cannot use destination", "Choose an existing writable directory"),
         ("parent_file", "cannot use destination", "Choose an existing writable directory"),
         ("encoder", "lacks required 'libx264'", "required FFmpeg capabilities"),

@@ -50,6 +50,7 @@ class AnalysisTransform:
     pad_y: int
     display_width: Fraction
     display_height: Fraction
+    display_left: Fraction = Fraction(0)
 
 
 type _BoxEvidence = tuple[Fraction, Fraction, Fraction, Fraction, Fraction]
@@ -111,12 +112,12 @@ def make_analysis_transform(
     target_height: int = 360,
 ) -> AnalysisTransform:
     """Build an aspect-preserving resize/letterbox transform for display-space imagery."""
-    disp_w = source_geometry.display_width
+    disp_w = source_geometry.active_display_width
     disp_h = source_geometry.display_height
     if canvas_size is None:
         if target_height <= 0:
             raise AnalysisError(f"target_height must be > 0, got {target_height}")
-        canvas_w = max(2, 2 * round(target_height * float(source_geometry.dar) / 2))
+        canvas_w = max(2, 2 * round(target_height * float(source_geometry.active_dar) / 2))
         canvas_h = target_height
         return AnalysisTransform(
             canvas_width=canvas_w,
@@ -127,6 +128,7 @@ def make_analysis_transform(
             pad_y=0,
             display_width=disp_w,
             display_height=disp_h,
+            display_left=source_geometry.active_left,
         )
 
     canvas_w, canvas_h = canvas_size
@@ -146,6 +148,7 @@ def make_analysis_transform(
         pad_y=pad_y,
         display_width=disp_w,
         display_height=disp_h,
+        display_left=source_geometry.active_left,
     )
 
 
@@ -213,7 +216,13 @@ def invert_canvas_box(
     clamped_bottom = max(Fraction(0, 1), min(transform.display_height, d_bottom))
     if clamped_left >= clamped_right or clamped_top >= clamped_bottom:
         return None
-    return clamped_left, clamped_top, clamped_right, clamped_bottom, conf
+    return (
+        clamped_left + transform.display_left,
+        clamped_top,
+        clamped_right + transform.display_left,
+        clamped_bottom,
+        conf,
+    )
 
 
 def _eye_pair(value: object) -> tuple[object, object] | None:
@@ -251,7 +260,7 @@ def _invert_canvas_eye(
         * transform.display_height
         / transform.resized_height
     )
-    return display_x, display_y
+    return display_x + transform.display_left, display_y
 
 
 def _invert_canvas_eyes(
@@ -619,11 +628,12 @@ def _iter_analyzed_shots(
     count = inspected.source_geometry.frame_count
     check = None if control is None or control.cancel is None else control.check
     cfg = TrackingConfig() if tracking_config is None else tracking_config
+    left, right = inspected.source_geometry.active_columns
     with tempfile.TemporaryFile() as spool:
 
         def detect_and_yield(frames: Iterable[NDArray[np.uint8]]) -> Generator[NDArray[np.uint8]]:
             for idx, frame in enumerate(frames):
-                canvas = prepare_canvas(frame, transform)
+                canvas = prepare_canvas(frame[:, left:right], transform)
                 inverted: list[_DisplayDetection] = []
                 for raw in detector.detect(canvas):
                     box = invert_canvas_box(raw, transform)

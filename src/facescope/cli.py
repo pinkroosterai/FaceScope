@@ -19,6 +19,8 @@ class _Arguments(argparse.Namespace):
     source: Path
     destination: str
     model: Path
+    detect_pillarbox: bool
+    processed_tag: str | None
 
 
 class _ConversionError(Exception):
@@ -34,7 +36,7 @@ def _parser() -> argparse.ArgumentParser:
         prog="facescope",
         allow_abbrev=False,
         formatter_class=_help_formatter,
-        description="Convert one local Matroska video to verified 16:9 without overwriting files.",
+        description="Convert local MKV, MP4 or AVI to verified 16:9 MKV without overwriting.",
         epilog=(
             "Requires FFmpeg and FFprobe on PATH and separately provisioned pinned\n"
             "YuNet weights. See the FaceScope setup guide for tools and model setup.\n"
@@ -48,7 +50,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     if sys.version_info >= (3, 14):
         parser.color = False
-    parser.add_argument("source", metavar="SOURCE", type=Path, help="local Matroska source")
+    parser.add_argument(
+        "source", metavar="SOURCE", type=Path, help="local MKV or stream-copy-compatible MP4/AVI"
+    )
     parser.add_argument(
         "destination",
         metavar="DESTINATION",
@@ -56,6 +60,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--model", metavar="PATH", type=Path, required=True, help="local YuNet model"
+    )
+    parser.add_argument(
+        "--detect-pillarbox", action="store_true", help="remove side bars if samples agree"
+    )
+    parser.add_argument(
+        "--processed-tag", metavar="KEY", help="write and verify the MKV tag KEY=1 (default: none)"
     )
     return parser
 
@@ -85,11 +95,13 @@ def _destination_path(requested: str) -> Path:
 def _plan_and_replay(args: _Arguments, staged: Path) -> None:
     print("facescope: planning crop...", file=sys.stderr, flush=True)
     try:
-        planning = plan_video(args.source, model_path=args.model)
+        planning = plan_video(
+            args.source, model_path=args.model, detect_pillarbox=args.detect_pillarbox
+        )
     except InspectionError as exc:
         raise _ConversionError(
             f"cannot inspect source {str(args.source)!r}: {exc}. "
-            "Check the file and use supported SDR Matroska media."
+            "Check the file and use supported SDR video in a compatible MKV, MP4 or AVI."
         ) from exc
     except AnalysisError as exc:
         raise _ConversionError(
@@ -104,7 +116,7 @@ def _plan_and_replay(args: _Arguments, staged: Path) -> None:
 
     print("facescope: rendering and verifying...", file=sys.stderr, flush=True)
     try:
-        replay_crop_plan(planning.plan, args.source, staged)
+        replay_crop_plan(planning.plan, args.source, staged, processed_tag=args.processed_tag)
     except VerificationError as exc:
         raise _ConversionError(
             f"cannot verify output for {args.destination!r}: {exc}. "
@@ -120,7 +132,8 @@ def _plan_and_replay(args: _Arguments, staged: Path) -> None:
 def _convert(args: _Arguments) -> None:
     if not args.source.is_file() or not os.access(args.source, os.R_OK):
         raise _ConversionError(
-            f"cannot read source {str(args.source)!r}. Choose a readable local Matroska file."
+            f"cannot read source {str(args.source)!r}. "
+            "Choose a readable local MKV, MP4 or AVI file."
         )
     if not args.model.is_file() or not os.access(args.model, os.R_OK):
         raise _ConversionError(

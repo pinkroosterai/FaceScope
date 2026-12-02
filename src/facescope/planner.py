@@ -18,6 +18,7 @@ from facescope.geometry import (
 )
 from facescope.motion import MotionProfile, measure_motion
 from facescope.plan import (
+    ACTIVE_BOUNDS_SCHEMA_VERSION,
     PLAN_SCHEMA_VERSION,
     AppliedRect,
     ClippedObservation,
@@ -197,9 +198,9 @@ def score_shot_observations(
 
     w_cfg = _validate_weights(ImportanceWeights() if weights is None else weights)
     shot_len = end_frame_exclusive - start_frame
-    disp_w = source_geometry.display_width
+    disp_left, disp_right = source_geometry.active_left, source_geometry.active_right
     disp_h = source_geometry.display_height
-    frame_area = disp_w * disp_h
+    frame_area = source_geometry.active_display_width * disp_h
 
     clamped: list[tuple[int, int, Fraction, Fraction, Fraction, Fraction, Fraction, Fraction]] = []
     track_frames: dict[int, set[int]] = defaultdict(set)
@@ -219,9 +220,9 @@ def score_shot_observations(
                 f"{prefix}.confidence must be <= 1, got {encode_rational(conf)}"
             )
 
-        left = max(Fraction(0, 1), min(disp_w, obs.left))
+        left = max(disp_left, min(disp_right, obs.left))
         top = max(Fraction(0, 1), min(disp_h, obs.top))
-        right = max(Fraction(0, 1), min(disp_w, obs.right))
+        right = max(disp_left, min(disp_right, obs.right))
         bottom = max(Fraction(0, 1), min(disp_h, obs.bottom))
         if left >= right or top >= bottom:
             raise PlanValidationError(
@@ -342,9 +343,9 @@ def plan_static_shot(
         end_frame_exclusive=end_frame_exclusive,
         strategy=ShotStrategy.STATIC,
         crop=AppliedRect(
-            left=Fraction(0, 1),
+            left=source_geometry.active_left,
             top=Fraction(chosen_top, 1),
-            right=source_geometry.display_width,
+            right=source_geometry.active_right,
             bottom=Fraction(chosen_top + crop_height, 1),
         ),
         reason=reason,
@@ -525,7 +526,11 @@ def plan_static_shots(
         )
 
     plan = CropPlan(
-        schema_version=PLAN_SCHEMA_VERSION,
+        schema_version=(
+            PLAN_SCHEMA_VERSION
+            if source_geometry.active_width is None
+            else ACTIVE_BOUNDS_SCHEMA_VERSION
+        ),
         source=source,
         stream=stream,
         source_geometry=source_geometry,

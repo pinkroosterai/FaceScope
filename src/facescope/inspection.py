@@ -134,6 +134,7 @@ class InspectedSource:
     color: ColorInterpretation
     streams: tuple[ContainerStreamInfo, ...]
     chapters: tuple[ChapterInfo, ...]
+    container: str = "matroska"
 
 
 def preflight_inspection_capabilities() -> str:
@@ -444,6 +445,17 @@ def inspect_mkv_source(
     check: Callable[[], None] | None = None,
 ) -> InspectedSource:
     """Inspect and validate a progressive CFR SDR MKV file against the D9 profile."""
+    return inspect_standalone_source(source_path, max_frames=max_frames, check=check, mkv_only=True)
+
+
+def inspect_standalone_source(
+    source_path: str | os.PathLike[str],
+    *,
+    max_frames: int | None,
+    check: Callable[[], None] | None,
+    mkv_only: bool = False,
+) -> InspectedSource:
+    """Strictly inspect a standalone source before any normalization."""
     check_frame_limit(max_frames, error=InspectionError)
     ffprobe_bin = preflight_inspection_capabilities()
     path = Path(source_path)
@@ -460,9 +472,16 @@ def inspect_mkv_source(
         raise InspectionError("Missing format metadata in ffprobe output")
     fmt = cast(Mapping[str, object], fmt_obj)
     format_names = {part.strip() for part in str(fmt.get("format_name", "")).split(",")}
-    if "matroska" not in format_names:
+    if "matroska" in format_names:
+        container = "matroska"
+    elif not mkv_only and "avi" in format_names:
+        container = "avi"
+    elif not mkv_only and "mp4" in format_names and path.suffix.casefold() == ".mp4":
+        container = "mp4"
+    else:
+        supported = "Matroska (MKV)" if mkv_only else "Matroska (MKV), MP4 or AVI"
         raise InspectionError(
-            f"Unsupported container format {fmt.get('format_name')!r}; expected Matroska (MKV)"
+            f"Unsupported container format {fmt.get('format_name')!r}; expected {supported}"
         )
     format_start = _parse_optional_time(fmt.get("start_time"))
     if format_start is None:
@@ -722,6 +741,7 @@ def inspect_mkv_source(
         color=merged_color,
         streams=inventory,
         chapters=_parse_chapters(container_info.get("chapters")),
+        container=container,
     )
 
 
@@ -949,6 +969,29 @@ def _pillarbox_hint(
         ):
             return crop
     return None
+
+
+def detect_active_columns(
+    inspected: InspectedSource,
+    *,
+    check: Callable[[], None] | None = None,
+) -> PillarboxCrop | None:
+    """Sample trusted full-height active bounds on a strictly inspected source."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise InspectionError("ffmpeg is required for pillarbox detection")
+    geom = inspected.source_geometry
+    return _pillarbox_hint(
+        ffmpeg,
+        inspected.path,
+        inspected.stream_identity.stream_index,
+        Fraction(geom.frame_count, 1) / inspected.frame_rate,
+        geom.stored_width,
+        geom.stored_height,
+        geom.sar,
+        geom.grid,
+        check,
+    )
 
 
 def probe_media(

@@ -283,7 +283,7 @@ def test_equal_dar_requires_no_vertical_crop() -> None:
         validate_crop_plan(cropped)
 
 
-@pytest.mark.parametrize("bad_version", [0, 1, 2, 3, 5, -1, "4", True, 4.0, None])
+@pytest.mark.parametrize("bad_version", [0, 1, 2, 3, 6, -1, "4", True, 4.0, None])
 def test_unknown_or_malformed_version_rejected(bad_version: object) -> None:
     payload = plan_to_dict(_sample_anamorphic_plan())
     payload["schema_version"] = bad_version

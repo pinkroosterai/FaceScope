@@ -97,10 +97,12 @@ destination after successful verification.
 
 ## Supported media and limitations
 
-- **Input:** trusted local `.mkv` files with one moving video stream. Use
-  progressive, constant-frame-rate SDR video. Rotation, interlace, variable
-  cadence, and HDR are not supported. The target must not be narrower than the
-  source's display aspect ratio.
+- **Input:** trusted local MKV, or MP4/AVI if all streams can be stream-copied
+  and verified in a temporary MKV. Use progressive, constant-frame-rate SDR
+  video with one moving video stream. Rotation, interlace, variable cadence,
+  and HDR are not supported. The target must not be narrower than the active
+  display aspect ratio. Side-bar detection is opt-in; see
+  [normalization and tags](docs/USAGE.md#input-normalization-and-output-tags).
 - **Limits:** 1,920 pixels per side and 2,073,600 pixels per frame for source,
   analysis, and output. There is no default frame-count cap; Python callers can
   set `max_frames`. Decoded pixels are streamed, but timing, retained plan data,

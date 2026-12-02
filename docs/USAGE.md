@@ -10,7 +10,7 @@ virtual environment's `bin` directory on `PATH`. With FFmpeg and FFprobe on
 facescope clip.mkv wide.mkv --model models/face_detection_yunet_2023mar.onnx
 ```
 
-Use a supported local Matroska source and the pinned model. The command uses
+Use a supported local MKV, MP4 or AVI source and the pinned model. The command uses
 static, shot-aware framing and square-pixel 16:9 output. It does not save a crop
 plan or fetch weights. The destination must be a new name in an existing writable
 local directory whose filesystem supports hard links. Existing files, symlinks
@@ -33,7 +33,7 @@ output is not rolled back.
 ## Python library
 
 Use `plan_video` and `replay_crop_plan` for
-normal conversions; use `inspect_mkv_source` to check a source independently.
+normal conversions; use `inspect_mkv_source` to check a native MKV independently.
 The exported geometry, solver evidence, and diagnostic helpers are lower-level
 building blocks, not necessary to integrate the library.
 
@@ -59,6 +59,27 @@ A pillarbox hint requires four of five short samples to agree on a chroma-aligne
 stored-pixel crop with near-symmetric side bars. Use `sample_pillarbox=False` to skip
 that sampling. The fingerprint hashes the file size and the first and last 64 KiB for
 batch scanning; replay still uses the full source hash and strict validation.
+
+## Input normalization and output tags
+
+FaceScope handles compatible MP4 and AVI by verifying a temporary, stream-copied
+MKV. It repeats normalization at replay and checks the result against the
+original file, not just against the temporary copy. It rejects combinations
+that cannot preserve the stream inventory, payloads, chapters, or presentation
+timing (for example, when a remux loses audio priming information). It does not
+drop uncopyable streams or transcode them to make a source pass. The original
+is not modified.
+
+Pass `--detect-pillarbox` (Python: `plan_video(..., detect_pillarbox=True)`)
+to apply the conservative sampled side-bar crop. Without agreement it keeps
+the full source width. With agreement it binds the active columns to the
+plan in original stored pixels; replay does not rerun detection.
+
+Use `--processed-tag REMASTERARR_PROCESSED` (Python:
+`replay_crop_plan(..., processed_tag="REMASTERARR_PROCESSED")`) to write and
+verify that container tag with value `1`. The key must start with an ASCII
+letter and have at most 64 ASCII letters, digits or underscores. FaceScope
+adds no processed tag unless requested; input metadata is still copied.
 
 ## Progress and cancellation
 
@@ -109,10 +130,11 @@ plan = load_plan_json(plan_file.read_text(encoding="utf-8"))
 replay = replay_crop_plan(plan, source, Path("clip-16x9.mkv"))
 ```
 
-A plan uses schema version 4. Loading validates the schema and rejects other
-versions; it does not authenticate the evidence or check the source. Replay
-checks the source bytes and stream/geometry before encoding. Re-encoding or
-remuxing a source changes the fingerprint: make a fresh plan. In a plan,
+Full-width plans use schema 4; plans with detected active columns use schema 5.
+Loading validates both schemas but does not authenticate the evidence or check
+the source. Replay checks the original source bytes and stream/geometry before
+encoding. Re-encoding or externally remuxing a source changes its fingerprint:
+make a fresh plan. In a plan,
 `shot.crop` is the best-static baseline and `plan.crop_at_frame(i)` gives the
 actual applied rectangle, including any optional adjustments.
 

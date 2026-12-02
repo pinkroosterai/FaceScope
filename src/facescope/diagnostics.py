@@ -85,11 +85,14 @@ def draw_debug_overlay(
         _draw_dashed_hline(display_frame, int(shot.crop.top), (0, 170, 255))
         _draw_dashed_hline(display_frame, int(shot.crop.bottom) - 1, (0, 170, 255))
 
+    scale_x = disp_w / float(geom.display_width)
+    left = max(1, round(float(crop.left) * scale_x))
+    right = min(disp_w - 2, round(float(crop.right) * scale_x) - 1)
     # Applied FaceScope crop: solid green
     cv2.rectangle(
         display_frame,
-        (1, applied_top),
-        (disp_w - 2, applied_bottom - 1),
+        (left, applied_top),
+        (right, applied_bottom - 1),
         (60, 230, 60),
         2,
     )
@@ -98,7 +101,6 @@ def draw_debug_overlay(
     clipped_by_track = {
         (c.frame_index, c.track_id): c.retained_fraction for c in shot.clipped_observations
     }
-    scale_x = disp_w / float(geom.display_width)
     for reg in shot.protected_regions:
         if reg.frame_index != frame_index:
             continue
@@ -157,9 +159,11 @@ def render_comparison_frame(
     center_top = centered_crop_top(geom, crop_h)
     applied_top = int(plan.crop_at_frame(frame_index).top)
 
-    display_clean = cast(
-        NDArray[np.uint8],
-        cv2.resize(frame_bgr, (disp_w, disp_h), interpolation=cv2.INTER_AREA),
+    left, right = geom.active_columns
+    display_clean = cv2.resize(
+        frame_bgr[:, left:right],
+        (max(1, round(disp_w * float(geom.active_display_width / geom.display_width))), disp_h),
+        interpolation=cv2.INTER_AREA,
     )
     panel_w = max(2, 2 * round((disp_h / 2) * float(plan.target.dar) / 2))
     panel_h = disp_h // 2
@@ -202,11 +206,14 @@ def _four_path_panel(
     panel_h = max(2, 2 * (plan.source_geometry.stored_height // 4))
     panel_w = max(2, 2 * round(panel_h * float(plan.target.dar) / 2))
     offset = frame_index - shot.start_frame
+    left, right = plan.source_geometry.active_columns
     panels: list[NDArray[np.uint8]] = []
     for label, path in zip(COMPARISON_LABELS, paths, strict=True):
         top = path[offset]
         panel = cv2.resize(
-            frame_bgr[top : top + height], (panel_w, panel_h), interpolation=cv2.INTER_AREA
+            frame_bgr[top : top + height, left:right],
+            (panel_w, panel_h),
+            interpolation=cv2.INTER_AREA,
         )
         caption = f"{label} | frame {frame_index} | y={top}"
         if label == "Selected":
@@ -271,9 +278,10 @@ def _placement_pair(
 ) -> NDArray[np.uint8]:
     height = plan.target.output_height
     width = plan.target.output_width
+    left, right = plan.source_geometry.active_columns
     panels: list[NDArray[np.uint8]] = []
     for label, top in placements:
-        crop = frame_bgr[top : top + int(shot.crop.height)]
+        crop = frame_bgr[top : top + int(shot.crop.height), left:right]
         panel = cv2.resize(crop, (width, height), interpolation=cv2.INTER_AREA)
         cv2.putText(
             panel,

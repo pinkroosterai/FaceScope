@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from itertools import pairwise
 from math import isfinite
@@ -375,10 +375,11 @@ def compare_motion_refinement(
     validate_crop_plan(plan)
     if plan.refinement_profile_id is None:
         raise PlanValidationError("Motion refinement comparison requires a refinement plan")
-    if (inspected.source_identity, inspected.stream_identity, inspected.source_geometry) != (
+    timing_geometry = replace(inspected.source_geometry, active_x=0, active_width=None)
+    if (inspected.source_identity, inspected.stream_identity, timing_geometry) != (
         plan.source,
         plan.stream,
-        plan.source_geometry,
+        replace(plan.source_geometry, active_x=0, active_width=None),
     ):
         raise SourceMismatchError(
             "Motion refinement timing must come from the planned source stream"

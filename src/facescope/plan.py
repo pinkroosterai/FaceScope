@@ -27,6 +27,7 @@ from facescope.rationals import (
 )
 
 PLAN_SCHEMA_VERSION: Final[int] = 4
+ACTIVE_BOUNDS_SCHEMA_VERSION: Final[int] = 5
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -111,6 +112,33 @@ class SourceGeometry:
     sar: Fraction
     frame_count: int
     grid: GridSpec
+    active_x: int = 0
+    active_width: int | None = None
+
+    @property
+    def active_columns(self) -> tuple[int, int]:
+        """Half-open active column range in original stored pixels."""
+        return self.active_x, self.active_x + self.active_stored_width
+
+    @property
+    def active_stored_width(self) -> int:
+        return self.stored_width if self.active_width is None else self.active_width
+
+    @property
+    def active_left(self) -> Fraction:
+        return self.active_x * self.sar
+
+    @property
+    def active_right(self) -> Fraction:
+        return self.active_left + self.active_display_width
+
+    @property
+    def active_display_width(self) -> Fraction:
+        return self.active_stored_width * self.sar
+
+    @property
+    def active_dar(self) -> Fraction:
+        return self.active_display_width / self.display_height
 
     @property
     def display_width(self) -> Fraction:
@@ -293,6 +321,13 @@ def _validate_source_geometry(geom: SourceGeometry) -> None:
     require_positive_rational(geom.sar, field="source_geometry.sar")
     require_positive_int(geom.frame_count, field="source_geometry.frame_count")
     _validate_grid(geom.grid, prefix="source_geometry.grid")
+    x = require_non_negative_int(geom.active_x, field="source_geometry.active_x")
+    if geom.active_width is not None:
+        active = require_positive_int(geom.active_width, field="source_geometry.active_width")
+        if x + active > w or active == w or x % geom.grid.x_step or active % geom.grid.x_step:
+            raise PlanValidationError("Active columns must be a narrower, aligned source range")
+    elif x:
+        raise PlanValidationError("active_x requires active_width")
     if w % geom.grid.x_step != 0:
         raise PlanValidationError(
             f"source_geometry.stored_width ({w}) must be divisible by "
@@ -324,10 +359,10 @@ def _validate_target(target: TargetSpec, source_geom: SourceGeometry) -> None:
         raise PlanValidationError(
             f"target raster {out_w}x{out_h} does not match exact target.dar {encode_rational(dar)}"
         )
-    if dar < source_geom.dar:
+    if dar < source_geom.active_dar:
         raise PlanValidationError(
             f"target.dar ({encode_rational(dar)}) cannot be narrower than "
-            f"source DAR ({encode_rational(source_geom.dar)})"
+            f"active source DAR ({encode_rational(source_geom.active_dar)})"
         )
 
 
@@ -343,10 +378,11 @@ def _validate_applied_rect(
     right = parse_rational(rect.right, field=f"{prefix}.right")
     bottom = parse_rational(rect.bottom, field=f"{prefix}.bottom")
 
-    if left != Fraction(0, 1) or right != source_geom.display_width:
+    if left != source_geom.active_left or right != source_geom.active_right:
         raise PlanValidationError(
-            f"{prefix} must cover full display width [0/1, "
-            f"{encode_rational(source_geom.display_width)}), got "
+            f"{prefix} must cover full display width of the active range "
+            f"[{encode_rational(source_geom.active_left)}, "
+            f"{encode_rational(source_geom.active_right)}), got "
             f"[{encode_rational(left)}, {encode_rational(right)})"
         )
     stored_left = left / source_geom.sar
@@ -494,7 +530,7 @@ def _validate_shot(
         r_top = require_non_negative_rational(reg.top, field=f"{reg_prefix}.top")
         r_right = require_positive_rational(reg.right, field=f"{reg_prefix}.right")
         r_bottom = require_positive_rational(reg.bottom, field=f"{reg_prefix}.bottom")
-        if r_left >= r_right or r_right > source_geom.display_width:
+        if not source_geom.active_left <= r_left < r_right <= source_geom.active_right:
             raise PlanValidationError(f"{reg_prefix} horizontal bounds out of display width")
         if r_top >= r_bottom or r_bottom > source_geom.display_height:
             raise PlanValidationError(f"{reg_prefix} vertical bounds out of display height")
@@ -567,10 +603,14 @@ def validate_crop_plan(plan: CropPlan) -> None:
             f"schema_version must be integer {PLAN_SCHEMA_VERSION}, "
             f"got {type(raw_version).__name__}"
         )
-    if raw_version != PLAN_SCHEMA_VERSION:
+    if raw_version not in (PLAN_SCHEMA_VERSION, ACTIVE_BOUNDS_SCHEMA_VERSION):
         raise PlanVersionError(
-            f"Unsupported crop plan schema_version {raw_version}; expected {PLAN_SCHEMA_VERSION}"
+            f"Unsupported crop plan schema_version {raw_version}; expected 4 or 5"
         )
+    if (raw_version == ACTIVE_BOUNDS_SCHEMA_VERSION) != (
+        plan.source_geometry.active_width is not None
+    ):
+        raise PlanVersionError("Schema 5 requires active bounds; schema 4 forbids them")
 
     _validate_source_identity(plan.source)
     _validate_stream_identity(plan.stream)
@@ -710,6 +750,17 @@ def plan_to_dict(plan: CropPlan) -> dict[str, object]:
             ]
         shots_list.append(shot_dict)
 
+    geom = plan.source_geometry
+    geometry: dict[str, object] = {
+        "stored_width": geom.stored_width,
+        "stored_height": geom.stored_height,
+        "sar": encode_rational(geom.sar),
+        "frame_count": geom.frame_count,
+        "grid": _grid_to_dict(geom.grid),
+    }
+    if geom.active_width is not None:
+        geometry.update(active_x=geom.active_x, active_width=geom.active_width)
+
     payload: dict[str, object] = {
         "schema_version": plan.schema_version,
         "policy": plan.policy.value,
@@ -718,13 +769,7 @@ def plan_to_dict(plan: CropPlan) -> dict[str, object]:
             "byte_size": plan.source.byte_size,
         },
         "stream": stream_dict,
-        "source_geometry": {
-            "stored_width": plan.source_geometry.stored_width,
-            "stored_height": plan.source_geometry.stored_height,
-            "sar": encode_rational(plan.source_geometry.sar),
-            "frame_count": plan.source_geometry.frame_count,
-            "grid": _grid_to_dict(plan.source_geometry.grid),
-        },
+        "source_geometry": geometry,
         "target": {
             "dar": encode_rational(plan.target.dar),
             "output_width": plan.target.output_width,
@@ -835,9 +880,9 @@ def plan_from_dict(raw: object) -> CropPlan:
             f"schema_version must be integer {PLAN_SCHEMA_VERSION}, "
             f"got {type(raw_version).__name__}"
         )
-    if raw_version != PLAN_SCHEMA_VERSION:
+    if raw_version not in (PLAN_SCHEMA_VERSION, ACTIVE_BOUNDS_SCHEMA_VERSION):
         raise PlanVersionError(
-            f"Unsupported crop plan schema_version {raw_version}; expected {PLAN_SCHEMA_VERSION}"
+            f"Unsupported crop plan schema_version {raw_version}; expected 4 or 5"
         )
 
     root_keys = frozenset(
@@ -895,6 +940,9 @@ def plan_from_dict(raw: object) -> CropPlan:
     )
 
     geom_keys = frozenset({"stored_width", "stored_height", "sar", "frame_count", "grid"})
+    has_active = raw_version == ACTIVE_BOUNDS_SCHEMA_VERSION
+    if has_active:
+        geom_keys |= {"active_x", "active_width"}
     geom_obj = _require_mapping(
         root["source_geometry"],
         field="source_geometry",
@@ -913,6 +961,12 @@ def plan_from_dict(raw: object) -> CropPlan:
             geom_obj["frame_count"], field="source_geometry.frame_count"
         ),
         grid=_parse_grid(geom_obj["grid"], field="source_geometry.grid"),
+        active_x=require_non_negative_int(geom_obj["active_x"], field="active_x")
+        if has_active
+        else 0,
+        active_width=require_positive_int(geom_obj["active_width"], field="active_width")
+        if has_active
+        else None,
     )
 
     tgt_keys = frozenset({"dar", "output_width", "output_height", "grid"})

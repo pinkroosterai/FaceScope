@@ -33,6 +33,10 @@ class InspectionError(FaceScopeError):
     """Raised when source media inspection fails or violates the accepted profile."""
 
 
+class RemuxError(InspectionError):
+    """Raised when input cannot be normalized into MKV without changing media."""
+
+
 class AnalysisError(FaceScopeError):
     """Raised when shot cut detection, model loading, or face detection fails."""
 

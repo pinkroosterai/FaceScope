@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import cast
 
 from facescope._limits import check_frame_count, check_frame_limit, check_media_raster
 from facescope._media import run_media
+from facescope._normalization import normalized_media
 from facescope.errors import RenderError, SourceMismatchError, VerificationError
 from facescope.geometry import output_pixel_format
-from facescope.inspection import InspectedSource, inspect_mkv_source
+from facescope.inspection import (
+    InspectedSource,
+    _mapping,  # pyright: ignore[reportPrivateUsage]
+    _run_ffprobe,  # pyright: ignore[reportPrivateUsage]
+    inspect_standalone_source,
+)
 from facescope.plan import CropPlan, validate_plan_for_source
 from facescope.progress import ExecutionControl, ProgressEvent, ProgressStage
 from facescope.verification import VerificationReport, verify_rendered_output
@@ -99,6 +107,7 @@ def replay_crop_plan(
     encoding: EncodingConfig | None = None,
     verify: bool = True,
     luma_tolerance: float = 4.0,
+    processed_tag: str | None = None,
     max_frames: int | None = None,
     progress: Callable[[ProgressEvent], None] | None = None,
     cancel: Callable[[], bool] | None = None,
@@ -128,14 +137,22 @@ def replay_crop_plan(
     )
     check_frame_limit(max_frames, error=RenderError)
     check_frame_count(plan.source_geometry.frame_count, max_frames, error=RenderError)
-    ffmpeg_bin, _ = preflight_replay_capabilities(check=check)
+    if processed_tag is not None and (
+        not isinstance(cast(object, processed_tag), str)
+        or re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", processed_tag) is None
+    ):
+        raise RenderError(
+            "processed_tag must start with an ASCII letter and contain up to 64 "
+            "ASCII letters, digits or underscores"
+        )
+    ffmpeg_bin, ffprobe_bin = preflight_replay_capabilities(check=check)
     validate_plan_for_source(plan, src_path, check=check)
-    inspected = inspect_mkv_source(src_path, max_frames=max_frames, check=check)
+    inspected = inspect_standalone_source(src_path, max_frames=max_frames, check=check)
     if inspected.stream_identity != plan.stream:
         raise SourceMismatchError(
             f"Stream mismatch: plan binds {plan.stream}, source has {inspected.stream_identity}"
         )
-    if inspected.source_geometry != plan.source_geometry:
+    if inspected.source_geometry != replace(plan.source_geometry, active_x=0, active_width=None):
         raise SourceMismatchError(
             f"Source geometry mismatch: plan has {plan.source_geometry}, "
             f"source has {inspected.source_geometry}"
@@ -145,9 +162,42 @@ def replay_crop_plan(
     if cfg.crf < 0 or cfg.crf > 51:
         raise RenderError(f"CRF must be in [0, 51], got {cfg.crf}")
 
+    with normalized_media(inspected, max_frames=max_frames, control=control) as normalized:
+        return _render_replay(
+            plan,
+            inspected,
+            normalized,
+            dest_path,
+            cfg,
+            ffmpeg_bin=ffmpeg_bin,
+            ffprobe_bin=ffprobe_bin,
+            out_pix_fmt=out_pix_fmt,
+            verify=verify,
+            luma_tolerance=luma_tolerance,
+            processed_tag=processed_tag,
+            control=control,
+        )
+
+
+def _render_replay(
+    plan: CropPlan,
+    inspected: InspectedSource,
+    normalized: InspectedSource,
+    dest_path: Path,
+    cfg: EncodingConfig,
+    *,
+    ffmpeg_bin: str,
+    ffprobe_bin: str,
+    out_pix_fmt: str,
+    verify: bool,
+    luma_tolerance: float,
+    processed_tag: str | None,
+    control: ExecutionControl,
+) -> ReplayResult:
+    check = None if control.cancel is None else control.check
     dest_resolved = dest_path.resolve()
     dest_resolved.parent.mkdir(parents=True, exist_ok=True)
-    src_resolved = src_path.resolve()
+    src_resolved = normalized.path.resolve()
 
     fd, raw_candidate = tempfile.mkstemp(
         prefix=f".{dest_resolved.name}.",
@@ -162,16 +212,19 @@ def replay_crop_plan(
         started = time.perf_counter()
         with tempfile.TemporaryDirectory() as cmd_dir:
             with (Path(cmd_dir) / "commands.txt").open("w", encoding="utf-8") as schedule:
-                schedule.writelines(_sendcmd_script(plan, inspected, check=check))
+                schedule.writelines(_sendcmd_script(plan, normalized, check=check))
                 has_commands = schedule.tell() > 0
 
-            tb = inspected.time_base
+            tb = normalized.time_base
             vf_parts = [f"settb={tb.numerator}/{tb.denominator}"]
             if has_commands:
                 vf_parts.append("sendcmd=f=commands.txt")
             y0 = int(plan.crop_at_frame(0).top)
             crop_h = int(plan.shots[0].crop.height)
-            vf_parts.append(f"crop={plan.source_geometry.stored_width}:{crop_h}:0:{y0}:exact=1")
+            geom = plan.source_geometry
+            vf_parts.append(
+                f"crop={geom.active_stored_width}:{crop_h}:{geom.active_x}:{y0}:exact=1"
+            )
             vf_parts.append(
                 f"scale={plan.target.output_width}:{plan.target.output_height}:flags=spline"
             )
@@ -222,7 +275,12 @@ def replay_crop_plan(
                 cmd.extend(["-colorspace", inspected.color.color_space])
             if inspected.color.chroma_location is not None:
                 cmd.extend(["-chroma_sample_location", inspected.color.chroma_location])
-            cmd.extend(["-map_chapters", "0", "-map_metadata", "0", str(candidate_path)])
+            cmd.extend(["-map_chapters", "0", "-map_metadata", "0"])
+            if normalized.container != inspected.container:
+                cmd.extend(["-default_mode", "passthrough", "-avoid_negative_ts", "disabled"])
+            if processed_tag is not None:
+                cmd.extend(["-metadata", f"{processed_tag}=1"])
+            cmd.append(str(candidate_path))
 
             proc = run_media(
                 cmd, cwd=cmd_dir, error=RenderError, stage="FFmpeg replay", check=check
@@ -242,7 +300,7 @@ def replay_crop_plan(
                 plan,
                 candidate_path,
                 luma_tolerance=luma_tolerance,
-                control=control if progress is not None or cancel is not None else None,
+                control=control if control.progress is not None or check is not None else None,
             )
             if not report.passed:
                 failures = [f"{c.name}: {c.detail}" for c in report.checks if not c.passed]
@@ -250,6 +308,19 @@ def replay_crop_plan(
                     "Rendered output failed independent verification: " + "; ".join(failures)
                 )
 
+        if processed_tag is not None:
+            data = _run_ffprobe(
+                ffprobe_bin,
+                ["-show_entries", "format_tags", str(candidate_path)],
+                error=VerificationError,
+                check=check,
+            )
+            tags = _mapping(_mapping(data.get("format")).get("tags"))
+            if not any(
+                key.casefold() == processed_tag.casefold() and value == "1"
+                for key, value in tags.items()
+            ):
+                raise VerificationError(f"Rendered output is missing marker {processed_tag}=1")
         control.check()
         os.replace(candidate_path, dest_resolved)
         return ReplayResult(
