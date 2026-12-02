@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from facescope._media import run_media
 from facescope.errors import RenderError, SourceMismatchError, VerificationError
+from facescope.geometry import output_pixel_format
 from facescope.inspection import InspectedSource, inspect_mkv_source
-from facescope.plan import CropPlan, GridSpec, validate_plan_for_source
+from facescope.plan import CropPlan, validate_plan_for_source
 from facescope.verification import VerificationReport, verify_rendered_output
 
 
@@ -42,38 +43,28 @@ def preflight_replay_capabilities() -> tuple[str, str]:
     if ffmpeg_bin is None or ffprobe_bin is None:
         raise RenderError("Missing 'ffmpeg' or 'ffprobe' on PATH; install FFmpeg first.")
 
-    enc_proc = subprocess.run(
+    enc_proc = run_media(
         [ffmpeg_bin, "-hide_banner", "-encoders"],
-        capture_output=True,
-        text=True,
-        check=False,
+        error=RenderError,
+        stage="FFmpeg encoder query",
+        timeout=30,
     )
-    if enc_proc.returncode != 0 or "libx264" not in enc_proc.stdout:
+    if enc_proc.returncode != 0 or b"libx264" not in enc_proc.stdout:
         raise RenderError("FFmpeg lacks required 'libx264' encoder")
 
-    flt_proc = subprocess.run(
+    flt_proc = run_media(
         [ffmpeg_bin, "-hide_banner", "-filters"],
-        capture_output=True,
-        text=True,
-        check=False,
+        error=RenderError,
+        stage="FFmpeg filter query",
+        timeout=30,
     )
     if flt_proc.returncode != 0:
         raise RenderError("Unable to query FFmpeg filters")
     for required in ("sendcmd", "crop", "scale", "setsar", "settb"):
-        if required not in flt_proc.stdout:
+        if required.encode() not in flt_proc.stdout:
             raise RenderError(f"FFmpeg lacks required filter '{required}'")
 
     return ffmpeg_bin, ffprobe_bin
-
-
-def _output_pixel_format(grid: GridSpec) -> str:
-    if grid == GridSpec(x_step=2, y_step=2):
-        return "yuv420p"
-    if grid == GridSpec(x_step=2, y_step=1):
-        return "yuv422p"
-    if grid == GridSpec(x_step=1, y_step=1):
-        return "yuv444p"
-    raise RenderError(f"Unsupported output raster chroma grid {grid}")
 
 
 def _sendcmd_script(plan: CropPlan, inspected: InspectedSource) -> str:
@@ -108,6 +99,7 @@ def replay_crop_plan(
     if src_path.resolve() == dest_path.resolve():
         raise RenderError("Destination path must differ from source path")
 
+    out_pix_fmt = output_pixel_format(plan.target.grid, error=RenderError)
     validate_plan_for_source(plan, src_path)
     inspected = inspect_mkv_source(src_path)
     if inspected.stream_identity != plan.stream:
@@ -120,7 +112,6 @@ def replay_crop_plan(
             f"source has {inspected.source_geometry}"
         )
 
-    out_pix_fmt = _output_pixel_format(plan.target.grid)
     cfg = EncodingConfig() if encoding is None else encoding
     if cfg.crf < 0 or cfg.crf > 51:
         raise RenderError(f"CRF must be in [0, 51], got {cfg.crf}")
@@ -203,9 +194,10 @@ def replay_crop_plan(
                 cmd.extend(["-chroma_sample_location", inspected.color.chroma_location])
             cmd.extend(["-map_chapters", "0", "-map_metadata", "0", str(candidate_path)])
 
-            proc = subprocess.run(cmd, cwd=cmd_dir, capture_output=True, text=True, check=False)
+            proc = run_media(cmd, cwd=cmd_dir, error=RenderError, stage="FFmpeg replay")
             if proc.returncode != 0:
-                detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+                detail = proc.stderr.decode("utf-8", errors="replace").strip()
+                detail = detail or f"exit code {proc.returncode}"
                 raise RenderError(f"FFmpeg single-pass render failed: {detail}")
 
         render_seconds = time.perf_counter() - started

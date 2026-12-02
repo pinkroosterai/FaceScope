@@ -260,6 +260,32 @@ def test_non_mkv_and_malformed_rejected(tmp_path: Path) -> None:
         inspect_mkv_source(corrupt)
 
 
+def test_cover_picture_before_moving_stream_rejected(tmp_path: Path) -> None:
+    source = tmp_path / "ambiguous.mkv"
+    source.write_bytes(b"mocked by ffprobe fixture")
+    container = {
+        "format": {"format_name": "matroska,webm"},
+        "streams": [
+            {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "mjpeg",
+                "disposition": {"attached_pic": 1},
+            },
+            {
+                "index": 1,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "disposition": {"attached_pic": 0},
+            },
+        ],
+    }
+    with patch("facescope.inspection._run_ffprobe", return_value=container) as probe:
+        with pytest.raises(InspectionError, match="first video stream must be the moving picture"):
+            inspect_mkv_source(source)
+        probe.assert_called_once()
+
+
 def test_ambiguous_missing_sar_and_conflicting_metadata_rejected(tmp_path: Path) -> None:
     valid_mkv = tmp_path / "valid.mkv"
     _run_ffmpeg(

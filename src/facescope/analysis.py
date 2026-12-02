@@ -6,8 +6,8 @@ import hashlib
 import math
 import os
 import shutil
-import subprocess
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import pairwise
@@ -19,6 +19,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scenedetect import AdaptiveDetector, FrameTimecode  # pyright: ignore[reportMissingTypeStubs]
 
+from facescope._media import media_pipe
 from facescope.errors import AnalysisError
 from facescope.inspection import InspectedSource
 from facescope.plan import SourceGeometry
@@ -511,7 +512,7 @@ def associate_shot_tracks(
     return observations
 
 
-def iter_decoded_bgr_frames(inspected: InspectedSource) -> Iterator[NDArray[np.uint8]]:
+def iter_decoded_bgr_frames(inspected: InspectedSource) -> Generator[NDArray[np.uint8]]:
     """Stream exact presentation-ordered BGR24 frames from an inspected MKV stream."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
@@ -526,6 +527,7 @@ def iter_decoded_bgr_frames(inspected: InspectedSource) -> Iterator[NDArray[np.u
         "-hide_banner",
         "-loglevel",
         "error",
+        "-nostdin",
         "-i",
         str(inspected.path),
         "-map",
@@ -538,13 +540,10 @@ def iter_decoded_bgr_frames(inspected: InspectedSource) -> Iterator[NDArray[np.u
         "bgr24",
         "-",
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdout is not None
-    assert proc.stderr is not None
     decoded_count = 0
-    try:
+    with media_pipe(cmd, mode="read", error=AnalysisError, stage="FFmpeg decode") as pipe:
         while True:
-            chunk = proc.stdout.read(frame_bytes)
+            chunk = pipe.read(frame_bytes)
             if not chunk:
                 break
             if len(chunk) != frame_bytes:
@@ -555,18 +554,10 @@ def iter_decoded_bgr_frames(inspected: InspectedSource) -> Iterator[NDArray[np.u
             arr = np.frombuffer(chunk, dtype=np.uint8).reshape((height, width, 3)).copy()
             decoded_count += 1
             yield arr
-        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
-        returncode = proc.wait()
-        if returncode != 0:
-            raise AnalysisError(f"FFmpeg decode failed ({returncode}): {stderr_text}")
-        if decoded_count != expected_frames:
-            raise AnalysisError(
-                f"Decoded {decoded_count} frames, expected {expected_frames} from inspection"
-            )
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+    if decoded_count != expected_frames:
+        raise AnalysisError(
+            f"Decoded {decoded_count} frames, expected {expected_frames} from inspection"
+        )
 
 
 def analyze_video(
@@ -598,7 +589,8 @@ def analyze_video(
         )
 
     c_detector: CutDetector = AdaptiveCutDetector() if cut_detector is None else cut_detector
-    canvases = [prepare_canvas(frame, transform) for frame in iter_decoded_bgr_frames(inspected)]
+    with closing(iter_decoded_bgr_frames(inspected)) as decoded:
+        canvases = [prepare_canvas(frame, transform) for frame in decoded]
     shot_ranges = c_detector.detect_cuts(
         canvases,
         frame_rate=inspected.frame_rate,

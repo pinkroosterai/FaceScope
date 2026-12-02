@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import cast
@@ -13,6 +12,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from facescope._media import media_pipe
 from facescope.analysis import iter_decoded_bgr_frames
 from facescope.errors import PlanValidationError, RenderError
 from facescope.evaluation import COMPARISON_LABELS, comparison_paths
@@ -330,8 +330,8 @@ def render_comparison_video(
     os.close(fd)
     candidate = Path(raw_candidate)
 
+    frames_iter = iter_decoded_bgr_frames(inspected)
     try:
-        frames_iter = iter_decoded_bgr_frames(inspected)
         first_frame = next(frames_iter, None)
         if first_frame is None:
             raise RenderError("Source yielded 0 frames for comparison view")
@@ -382,24 +382,17 @@ def render_comparison_video(
             "yuv420p",
             str(candidate),
         ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert proc.stdin is not None
-        assert proc.stderr is not None
-        try:
-            proc.stdin.write(first_panel.tobytes())
+        with media_pipe(
+            cmd, mode="write", error=RenderError, stage="Comparison video encoding"
+        ) as pipe:
+            pipe.write(first_panel.tobytes())
             for idx, frame in enumerate(frames_iter, start=1):
                 panel = panel_for(frame, idx)
-                proc.stdin.write(panel.tobytes())
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
-        returncode = proc.wait()
-        if returncode != 0:
-            raise RenderError(f"Comparison video encoding failed ({returncode}): {stderr_text}")
+                pipe.write(panel.tobytes())
 
         os.replace(candidate, dest_resolved)
         return dest
     finally:
+        frames_iter.close()
         if candidate.exists():
             candidate.unlink(missing_ok=True)

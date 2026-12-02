@@ -17,6 +17,7 @@ from facescope.analysis import (
     analyze_video,
 )
 from facescope.errors import InvalidCandidateError, PlanValidationError, SolverError
+from facescope.geometry import output_pixel_format, select_output_raster
 from facescope.inspection import InspectedSource, inspect_mkv_source
 from facescope.motion import DEFAULT_MOTION_PROFILE, MotionProfile
 from facescope.plan import (
@@ -197,7 +198,9 @@ def plan_video(
     if refine_motion and policy != PlanningPolicy.AUTO:
         raise PlanValidationError("refine_motion requires AUTO policy")
     resolved_grid = GridSpec(x_step=2, y_step=2) if output_grid is None else output_grid
+    output_pixel_format(resolved_grid)
     inspected = inspect_mkv_source(source_path)
+    select_output_raster(inspected.source_geometry, target_dar, resolved_grid)
 
     started = time.perf_counter()
     shot_ranges, observations = analyze_video(

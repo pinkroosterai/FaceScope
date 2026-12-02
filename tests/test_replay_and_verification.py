@@ -32,7 +32,6 @@ from facescope import (
     ShotStrategy,
     SourceMismatchError,
     VerificationError,
-    VerificationReport,
     dump_plan_json,
     inspect_mkv_source,
     load_plan_json,
@@ -131,6 +130,8 @@ def _build_rich_cut_offset_fixture(tmp_path: Path) -> Path:
         "0",
         "-i",
         str(concat_txt),
+        "-itsoffset",
+        "0.125",
         "-f",
         "lavfi",
         "-i",
@@ -248,8 +249,47 @@ def test_saved_plan_replays_offline_preserving_markers_streams_offsets_and_color
     frames = np.frombuffer(out_raw, dtype=np.uint8).reshape((20, h, w))
     for idx in (0, 9, 10, 19):
         # Marker must remain completely unclipped and bright inside the output picture
-        assert int(frames[idx].max()) > 220
-        assert int((frames[idx].mean(axis=1) > 15).sum()) >= 35
+        assert 2300 <= int((frames[idx] > 220).sum()) <= 2500
+
+    # Identify copied audio by packet content and compare its offset from the visible cut.
+    def markers(path: Path) -> tuple[Fraction, dict[str, Fraction]]:
+        probe = json.loads(
+            subprocess.check_output(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-show_packets",
+                    "-show_data_hash",
+                    "sha256",
+                    "-show_entries",
+                    "packet=stream_index,pts_time,data_hash",
+                    "-of",
+                    "json",
+                    str(path),
+                ]
+            )
+        )
+        packets = probe["packets"]
+        cut_pts = sorted(Fraction(p["pts_time"]) for p in packets if p["stream_index"] == 0)[10]
+        audio = {
+            p["data_hash"]: Fraction(p["pts_time"]) - cut_pts
+            for p in packets
+            if p["stream_index"] == 1
+        }
+        return cut_pts, audio
+
+    source_cut, source_audio = markers(source)
+    output_cut, output_audio = markers(dest)
+    assert abs(source_cut - Fraction(1917, 1000)) <= Fraction(1, 1000)
+    assert abs(output_cut - source_cut) <= Fraction(1, 1000)
+    before = max(
+        (key for key, pts in source_audio.items() if pts < 0), key=source_audio.__getitem__
+    )
+    after = min((key for key, pts in source_audio.items() if pts > 0), key=source_audio.__getitem__)
+    assert min(source_audio.values()) > Fraction(-1, 3)  # Audio starts late by design.
+    for marker in (before, after):
+        assert abs(output_audio[marker] - source_audio[marker]) <= Fraction(1, 1000)
 
 
 def test_anamorphic_raster_tie_replays_to_smaller_square_pixel_16_9(tmp_path: Path) -> None:
@@ -457,6 +497,10 @@ def test_replay_preserves_existing_destination_on_mismatch_corruption_and_interr
         "lavfi",
         "-i",
         "color=c=navy:s=320x240:r=25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=0.24",
         "-frames:v",
         "6",
         "-vf",
@@ -480,20 +524,40 @@ def test_replay_preserves_existing_destination_on_mismatch_corruption_and_interr
     with pytest.raises(PlanValidationError):
         load_plan_json(json.dumps(bad_dict))
 
-    # 2. Verification failure -> raises VerificationError, preserves destination, no temp file left
-    def _failing_verify(*_args: object, **_kwargs: object) -> VerificationReport:
-        from facescope import VerificationCheck
+    # Unsupported targets fail before any detector or encoder work.
+    with pytest.raises(PlanValidationError, match="cannot be narrower"):
+        plan_video(source, target_dar=Fraction(1, 1))
+    with pytest.raises(PlanValidationError, match="Unsupported output raster chroma grid"):
+        plan_video(source, output_grid=GridSpec(x_step=4, y_step=4))
+    unsupported = replace(planned.plan, target=replace(planned.plan.target, grid=GridSpec(4, 4)))
+    with pytest.raises(renderer.RenderError, match="Unsupported output raster chroma grid"):
+        replay_crop_plan(unsupported, source, dest)
+    assert dest.read_bytes() == sentinel_bytes
 
-        return VerificationReport(checks=(VerificationCheck("forced", False, "forced fail"),))
+    # Simulate a candidate that lost its trailing audio stream; exercise real verification.
+    run_media = renderer.run_media
 
-    monkeypatch.setattr("facescope.renderer.verify_rendered_output", _failing_verify)
-    with pytest.raises(VerificationError):
-        replay_crop_plan(planned.plan, source, dest, encoding=EncodingConfig(preset="ultrafast"))
+    def _drop_audio(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if kwargs["stage"] == "FFmpeg replay":
+            return run_media(
+                [*cmd[:-1], "-an", cmd[-1]],
+                error=renderer.RenderError,
+                stage="FFmpeg replay",
+                cwd=str(kwargs["cwd"]),
+            )
+        return run_media(cmd, error=renderer.RenderError, stage=str(kwargs["stage"]), timeout=30)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(renderer, "run_media", _drop_audio)
+        with pytest.raises(VerificationError, match="streams: stream count 1 != source 2"):
+            replay_crop_plan(
+                planned.plan, source, dest, encoding=EncodingConfig(preset="ultrafast")
+            )
     assert dest.read_bytes() == sentinel_bytes
     assert list(dest_dir.iterdir()) == [dest]
 
     # 3. Interruption during verification -> preserves destination and cleans temp candidate
-    def _interrupt_verify(*_args: object, **_kwargs: object) -> VerificationReport:
+    def _interrupt_verify(*_args: object, **_kwargs: object) -> None:
         raise KeyboardInterrupt("simulated interrupt")
 
     monkeypatch.setattr("facescope.renderer.verify_rendered_output", _interrupt_verify)

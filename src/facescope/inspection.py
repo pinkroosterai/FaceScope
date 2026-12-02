@@ -5,14 +5,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import cast
 
-from facescope.errors import InspectionError, PlanValidationError
+from facescope._media import run_media
+from facescope.errors import FaceScopeError, InspectionError, PlanValidationError
 from facescope.plan import (
     GridSpec,
     SourceGeometry,
@@ -98,23 +98,22 @@ def preflight_inspection_capabilities() -> str:
     return ffprobe_bin
 
 
-def _run_ffprobe(ffprobe_bin: str, args: list[str]) -> dict[str, object]:
-    proc = subprocess.run(
-        [ffprobe_bin, "-v", "error", *args, "-of", "json"],
-        capture_output=True,
-        text=True,
-        check=False,
+def _run_ffprobe(
+    ffprobe_bin: str, args: list[str], *, error: type[FaceScopeError] = InspectionError
+) -> dict[str, object]:
+    proc = run_media(
+        [ffprobe_bin, "-v", "error", *args, "-of", "json"], error=error, stage="ffprobe"
     )
     if proc.returncode != 0:
-        detail = proc.stderr.strip().splitlines()
+        detail = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
         msg = detail[-1] if detail else f"exit code {proc.returncode}"
-        raise InspectionError(f"ffprobe failed: {msg}")
+        raise error(f"ffprobe failed: {msg}")
     try:
         parsed: object = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise InspectionError(f"ffprobe returned invalid JSON: {exc}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise error(f"ffprobe returned invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
-        raise InspectionError("ffprobe output root is not a JSON object")
+        raise error("ffprobe output root is not a JSON object")
     return cast(dict[str, object], parsed)
 
 
@@ -381,6 +380,11 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
         )
     video = picture_streams[0]
     stream_index = int(cast(int, video["index"]))
+    first_video = next(s for s in inventory if s.codec_type == "video")
+    if first_video.stream_index != stream_index:
+        raise InspectionError(
+            "Unsupported video stream order: the first video stream must be the moving picture"
+        )
     codec_name = str(video.get("codec_name", "")).strip()
     if not codec_name:
         raise InspectionError("Selected video stream has missing codec_name")

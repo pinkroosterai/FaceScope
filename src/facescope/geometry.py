@@ -7,11 +7,24 @@ from collections.abc import Iterable
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
-from facescope.errors import PlanValidationError
+from facescope.errors import FaceScopeError, PlanValidationError
 from facescope.rationals import encode_rational, require_positive_rational
 
 if TYPE_CHECKING:
     from facescope.plan import GridSpec, SourceGeometry, TargetSpec
+
+
+def output_pixel_format(
+    grid: GridSpec, *, error: type[FaceScopeError] = PlanValidationError
+) -> str:
+    """Return the encoder's 8-bit pixel format for a supported output grid."""
+    if (grid.x_step, grid.y_step) == (2, 2):
+        return "yuv420p"
+    if (grid.x_step, grid.y_step) == (2, 1):
+        return "yuv422p"
+    if (grid.x_step, grid.y_step) == (1, 1):
+        return "yuv444p"
+    raise error(f"Unsupported output raster chroma grid {grid}")
 
 
 def display_to_stored_x(x_display: Fraction, sar: Fraction) -> Fraction:

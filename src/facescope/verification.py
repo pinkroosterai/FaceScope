@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
-import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -16,7 +15,9 @@ from typing import cast
 import cv2
 import numpy as np
 
+from facescope._media import run_media
 from facescope.errors import VerificationError
+from facescope.geometry import output_pixel_format
 from facescope.inspection import (
     ChapterInfo,
     ContainerStreamInfo,
@@ -27,7 +28,7 @@ from facescope.inspection import (
     _parse_stream_inventory,  # pyright: ignore[reportPrivateUsage]
     _run_ffprobe,  # pyright: ignore[reportPrivateUsage]
 )
-from facescope.plan import CropPlan, GridSpec
+from facescope.plan import CropPlan
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,17 +52,6 @@ class VerificationReport:
         return all(check.passed for check in self.checks)
 
 
-def expected_output_pix_fmt(grid: GridSpec) -> str:
-    """Return the expected SDR 8-bit pixel format for an output chroma grid."""
-    if grid == GridSpec(x_step=2, y_step=2):
-        return "yuv420p"
-    if grid == GridSpec(x_step=2, y_step=1):
-        return "yuv422p"
-    if grid == GridSpec(x_step=1, y_step=1):
-        return "yuv444p"
-    raise VerificationError(f"Unsupported output raster chroma grid {grid}")
-
-
 def _stream_hashes(ffmpeg_bin: str, media_path: Path, stream_indices: Sequence[int]) -> list[str]:
     if not stream_indices:
         return []
@@ -69,10 +59,14 @@ def _stream_hashes(ffmpeg_bin: str, media_path: Path, stream_indices: Sequence[i
     for idx in stream_indices:
         cmd.extend(["-map", f"0:{idx}"])
     cmd.extend(["-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"])
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = run_media(cmd, error=VerificationError, stage="FFmpeg copied stream hashing")
     if proc.returncode != 0:
-        return []
-    return [line.rpartition("=")[2].strip() for line in proc.stdout.splitlines() if line.strip()]
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise VerificationError(
+            f"FFmpeg copied stream hashing failed ({proc.returncode}): {detail}"
+        )
+    hashes = proc.stdout.decode("utf-8", errors="replace").splitlines()
+    return [line.rpartition("=")[2].strip() for line in hashes if line.strip()]
 
 
 def _packet_inventory(
@@ -87,6 +81,7 @@ def _packet_inventory(
             "packet=pts_time,size",
             str(media_path),
         ],
+        error=VerificationError,
     )
     packets = data.get("packets")
     if not isinstance(packets, list):
@@ -110,7 +105,7 @@ def _attachment_hashes(
     with tempfile.TemporaryDirectory() as td:
         for idx in range(attachment_count):
             target = Path(td) / f"att_{idx}.bin"
-            proc = subprocess.run(
+            run_media(
                 [
                     ffmpeg_bin,
                     "-y",
@@ -123,12 +118,10 @@ def _attachment_hashes(
                     "-i",
                     str(media_path),
                 ],
-                capture_output=True,
-                text=True,
-                check=False,
+                error=VerificationError,
+                stage="FFmpeg attachment extraction",
             )
             if not target.is_file():
-                _ = proc
                 return None
             with target.open("rb") as handle:
                 hashes.append(hashlib.file_digest(handle, "sha256").hexdigest())
@@ -144,7 +137,7 @@ def _decode_gray_frames(
     expected_count: int,
 ) -> list[np.ndarray[tuple[int, int], np.dtype[np.uint8]]]:
     frame_bytes = width * height
-    proc = subprocess.run(
+    proc = run_media(
         [
             ffmpeg_bin,
             "-hide_banner",
@@ -163,8 +156,8 @@ def _decode_gray_frames(
             "gray",
             "-",
         ],
-        capture_output=True,
-        check=False,
+        error=VerificationError,
+        stage="FFmpeg picture check decoding",
     )
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -246,7 +239,11 @@ def verify_rendered_output(
     if not out.is_file():
         raise VerificationError(f"Rendered candidate file does not exist: {out}")
 
-    info = _run_ffprobe(ffprobe_bin, ["-show_format", "-show_streams", "-show_chapters", str(out)])
+    info = _run_ffprobe(
+        ffprobe_bin,
+        ["-show_format", "-show_streams", "-show_chapters", str(out)],
+        error=VerificationError,
+    )
     fmt_obj = info.get("format")
     if not isinstance(fmt_obj, Mapping):
         raise VerificationError("Missing format metadata in rendered candidate")
@@ -272,8 +269,10 @@ def verify_rendered_output(
         for pos, s in enumerate(inspected.streams)
         if s.stream_index == inspected.stream_identity.stream_index
     )
-    if video_pos >= len(stream_dicts) or stream_dicts[video_pos].get("codec_type") != "video":
-        raise VerificationError("Rendered candidate missing video stream at expected position")
+    stream_check = _compare_streams(inspected.streams, out_streams, video_pos=video_pos)
+    if not stream_check.passed:
+        # Without a matching inventory, positional payload and timing comparisons are invalid.
+        return VerificationReport(checks=(stream_check,))
     out_video = stream_dicts[video_pos]
     out_video_index = int(cast(int, out_video["index"]))
 
@@ -285,7 +284,7 @@ def verify_rendered_output(
     out_h = out_video.get("height")
     out_sar = _parse_ratio(out_video.get("sample_aspect_ratio"), separator=":")
     out_dar = _parse_ratio(out_video.get("display_aspect_ratio"), separator=":")
-    exp_pix = expected_output_pix_fmt(plan.target.grid)
+    exp_pix = output_pixel_format(plan.target.grid, error=VerificationError)
     out_pix = str(out_video.get("pix_fmt", ""))
     geom_ok = (
         out_w == plan.target.output_width
@@ -327,6 +326,7 @@ def verify_rendered_output(
     frame_data = _run_ffprobe(
         ffprobe_bin,
         ["-select_streams", str(out_video_index), "-show_entries", "frame=pts_time", str(out)],
+        error=VerificationError,
     )
     raw_frames = frame_data.get("frames")
     out_pts: list[Fraction] = []
@@ -348,7 +348,7 @@ def verify_rendered_output(
     )
 
     # 4. Non-video stream inventory, payload hashes, and packet timestamps
-    checks.append(_compare_streams(inspected.streams, out_streams, video_pos=video_pos))
+    checks.append(stream_check)
     other_pairs = [
         (pos, s.stream_index)
         for pos, s in enumerate(inspected.streams)
