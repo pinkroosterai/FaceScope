@@ -28,6 +28,7 @@ from facescope import (
     PlanningPolicy,
     PlanValidationError,
     RawDetection,
+    RefinementReason,
     ShotStrategy,
     SourceMismatchError,
     VerificationError,
@@ -358,7 +359,10 @@ def test_dynamic_replay_matches_independent_row_and_time_markers(
         observations=[
             FaceObservation(
                 6, 0, Fraction(60), Fraction(60), Fraction(90), Fraction(84), Fraction(1)
-            )
+            ),
+            FaceObservation(
+                2, 0, Fraction(60), Fraction(6), Fraction(90), Fraction(20), Fraction(1)
+            ),
         ],
     )
     starting, fixed, ending = plan.shots
@@ -369,6 +373,7 @@ def test_dynamic_replay_matches_independent_row_and_time_markers(
         policy=PlanningPolicy.AUTO,
         profile_id="fixture-only",
         composition_profile_id="fixture-composition",
+        refinement_profile_id="fixture-refinement",
         shots=(
             replace(
                 starting,
@@ -376,6 +381,11 @@ def test_dynamic_replay_matches_independent_row_and_time_markers(
                 reason=CropReason.MOTION_SELECTED,
                 applied_tops=moving_rows,
                 composition_reason=CompositionReason.MOVING_UNCHANGED,
+                refinement_reason=RefinementReason.ADJUSTED,
+                original_motion_tops=(10, 8, 6, 0, 0, 0),
+                protected_regions=(
+                    replace(starting.protected_regions[0], eye_midpoint_y=Fraction(10)),
+                ),
             ),
             replace(
                 fixed,

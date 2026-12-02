@@ -16,7 +16,7 @@ from facescope.geometry import (
     select_crop_height,
     select_output_raster,
 )
-from facescope.motion import measure_motion
+from facescope.motion import MotionProfile, measure_motion
 from facescope.plan import (
     PLAN_SCHEMA_VERSION,
     AppliedRect,
@@ -88,10 +88,10 @@ _CLEARANCE_TARGET: Final[Fraction] = Fraction(1, 3)
 _CLEARANCE_WEIGHT: Final[Fraction] = Fraction(1, 2)
 
 
-def _composition_loss(
+def composition_loss(
     regions: Sequence[ProtectedRegionEvidence], top: int, height: int, source_height: int
 ) -> Fraction:
-    # Both terms are fractions of a picture height. No eye position is imputed.
+    """Score weighted eye displacement and face-box clearance in picture-height units."""
     loss = Fraction(0)
     for region in regions:
         eye_y = region.eye_midpoint_y
@@ -127,7 +127,7 @@ def refine_fixed_shot(shot: ShotPlan, geometry: SourceGeometry) -> ShotPlan:
     origin = baseline // step
 
     def loss(index: int) -> Fraction:
-        return _composition_loss(regions, index * step, height, geometry.stored_height)
+        return composition_loss(regions, index * step, height, geometry.stored_height)
 
     # The loss is convex (absolute displacement and a one-sided deficit).
     # Search only toward a strictly improving neighbor, stopping at the closest tied minimum.
@@ -422,6 +422,65 @@ def select_applied_shot(
         reason=CropReason.MOTION_SELECTED,
         applied_tops=tuple(tops),
         clipped_observations=tuple(clipped),
+    )
+
+
+def select_refined_motion(
+    baseline: ShotPlan,
+    candidate_tops: Sequence[int],
+    geometry: SourceGeometry,
+    timestamps: Sequence[Fraction],
+    profile: MotionProfile,
+) -> ShotPlan:
+    """Validate a moving candidate independently; keep baseline without exact composition gain."""
+    if baseline.strategy != ShotStrategy.DYNAMIC:
+        raise PlanValidationError("Motion refinement requires an already moving shot")
+    if not any(reg.eye_midpoint_y is not None for reg in baseline.protected_regions):
+        return baseline
+
+    height, top = int(baseline.crop.height), int(baseline.crop.top)
+    static_clips: list[ClippedObservation] = []
+    for region in baseline.protected_regions:
+        retained = retained_vertical_fraction(region.top, region.bottom, top, height)
+        if retained < 1:
+            static_clips.append(
+                ClippedObservation(region.frame_index, region.track_id, retained, region.weight)
+            )
+    static = replace(
+        baseline,
+        strategy=ShotStrategy.STATIC,
+        reason=CropReason.INFEASIBLE_BEST_RETENTION,
+        applied_tops=(),
+        clipped_observations=tuple(static_clips),
+    )
+    checked = select_applied_shot(
+        static,
+        candidate_tops,
+        source_geometry=geometry,
+        shot_timestamps=timestamps,
+        max_speed=profile.max_speed,
+        max_acceleration=profile.max_acceleration,
+    )
+    if checked.strategy != ShotStrategy.DYNAMIC or len(set(checked.applied_tops)) < 2:
+        raise InvalidCandidateError("Refined candidate fails existing motion selection")
+
+    before = after = Fraction(0)
+    for region in baseline.protected_regions:
+        offset = region.frame_index - baseline.start_frame
+        original_top = baseline.applied_tops[offset]
+        selected_top = checked.applied_tops[offset]
+        if retained_vertical_fraction(
+            region.top, region.bottom, selected_top, height
+        ) < retained_vertical_fraction(region.top, region.bottom, original_top, height):
+            raise InvalidCandidateError("Refined candidate worsens retention for an observation")
+        before += composition_loss((region,), original_top, height, geometry.stored_height)
+        after += composition_loss((region,), selected_top, height, geometry.stored_height)
+    if after >= before:
+        return baseline
+    return replace(
+        baseline,
+        applied_tops=checked.applied_tops,
+        clipped_observations=checked.clipped_observations,
     )
 
 

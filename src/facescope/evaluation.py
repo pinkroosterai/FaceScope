@@ -8,8 +8,9 @@ from fractions import Fraction
 from itertools import pairwise
 from math import isfinite
 
-from facescope.errors import PlanValidationError
+from facescope.errors import PlanValidationError, SourceMismatchError
 from facescope.geometry import centered_crop_top, legal_crop_tops, select_crop_height
+from facescope.inspection import InspectedSource
 from facescope.motion import MotionMetrics, measure_motion
 from facescope.plan import (
     ClippedObservation,
@@ -17,11 +18,12 @@ from facescope.plan import (
     CropPlan,
     CropReason,
     ProtectedRegionEvidence,
+    RefinementReason,
     ShotPlan,
     ShotStrategy,
     validate_crop_plan,
 )
-from facescope.planner import retained_vertical_fraction
+from facescope.planner import composition_loss, retained_vertical_fraction
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +264,7 @@ class CompositionMetrics:
     box_top_clearance: Fraction | None
     retention: Fraction | None
     clipped: tuple[ClippedObservation, ...]
+    loss: Fraction
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,8 +288,10 @@ def _composition_metrics(
 ) -> CompositionMetrics:
     height = int(shot.crop.height)
     eye_sum = eye_weight = clearance_sum = total_weight = Fraction(0)
+    loss = Fraction(0)
     for region in shot.protected_regions:
         top = tops[region.frame_index - shot.start_frame]
+        loss += composition_loss((region,), top, height, source_height)
         clearance_sum += region.weight * (region.top - top) / height
         total_weight += region.weight
         eye = region.eye_midpoint_y
@@ -299,6 +304,17 @@ def _composition_metrics(
         clearance_sum / total_weight if total_weight else None,
         retention,
         clips,
+        loss,
+    )
+
+
+def _worsened(baseline: CompositionMetrics, selected: CompositionMetrics) -> int:
+    before = {
+        (clip.frame_index, clip.track_id): clip.retained_fraction for clip in baseline.clipped
+    }
+    return sum(
+        clip.retained_fraction < before.get((clip.frame_index, clip.track_id), Fraction(1))
+        for clip in selected.clipped
     )
 
 
@@ -310,16 +326,12 @@ def compare_composition(plan: CropPlan) -> tuple[CompositionComparison, ...]:
     comparisons: list[CompositionComparison] = []
     for shot in plan.shots:
         count = shot.end_frame_exclusive - shot.start_frame
-        baseline_tops = shot.applied_tops or (int(shot.crop.top),) * count
-        selected_tops = (
-            shot.applied_tops or (int(shot.crop_at_frame(shot.start_frame).top),) * count
-        )
+        moving = shot.original_motion_tops or shot.applied_tops
+        baseline_tops = moving or (int(shot.crop.top),) * count
+        selected_tops = moving or (int(shot.crop_at_frame(shot.start_frame).top),) * count
         height = plan.source_geometry.stored_height
         baseline = _composition_metrics(shot, baseline_tops, height)
         selected = _composition_metrics(shot, selected_tops, height)
-        before = {
-            (clip.frame_index, clip.track_id): clip.retained_fraction for clip in baseline.clipped
-        }
         assert shot.composition_reason is not None
         comparisons.append(
             CompositionComparison(
@@ -330,16 +342,80 @@ def compare_composition(plan: CropPlan) -> tuple[CompositionComparison, ...]:
                 selected_tops,
                 len(shot.protected_regions),
                 sum(region.eye_midpoint_y is not None for region in shot.protected_regions),
-                sum(
-                    clip.retained_fraction
-                    < before.get((clip.frame_index, clip.track_id), Fraction(1))
-                    for clip in selected.clipped
-                ),
+                _worsened(baseline, selected),
                 baseline,
                 selected,
             )
         )
     return tuple(comparisons)
+
+
+@dataclass(frozen=True, slots=True)
+class MotionRefinementComparison:
+    """One moving shot compared with its original AUTO path on inspected timing."""
+
+    start_frame: int
+    end_frame_exclusive: int
+    reason: RefinementReason
+    baseline_tops: tuple[int, ...]
+    selected_tops: tuple[int, ...]
+    observation_count: int
+    usable_eye_count: int
+    worsened_observation_count: int
+    baseline: CompositionMetrics
+    selected: CompositionMetrics
+    baseline_motion: MotionMetrics
+    selected_motion: MotionMetrics
+
+
+def compare_motion_refinement(
+    plan: CropPlan, inspected: InspectedSource
+) -> tuple[MotionRefinementComparison, ...]:
+    """Report original and selected moving paths against identical observations and PTS."""
+    validate_crop_plan(plan)
+    if plan.refinement_profile_id is None:
+        raise PlanValidationError("Motion refinement comparison requires a refinement plan")
+    if (inspected.source_identity, inspected.stream_identity, inspected.source_geometry) != (
+        plan.source,
+        plan.stream,
+        plan.source_geometry,
+    ):
+        raise SourceMismatchError(
+            "Motion refinement timing must come from the planned source stream"
+        )
+    timestamps = inspected.frame_pts_times
+    if len(timestamps) != plan.source_geometry.frame_count or any(
+        b <= a for a, b in pairwise(timestamps)
+    ):
+        raise PlanValidationError("Comparison requires increasing timestamps for every frame")
+    results: list[MotionRefinementComparison] = []
+    for shot in plan.shots:
+        if shot.refinement_reason is None:
+            continue
+        start, end = shot.start_frame, shot.end_frame_exclusive
+        before = shot.original_motion_tops or shot.applied_tops
+        after = shot.applied_tops
+        height = plan.source_geometry.stored_height
+        prior = _composition_metrics(shot, before, height)
+        selected = _composition_metrics(shot, after, height)
+        crop_height = int(shot.crop.height)
+        results.append(
+            MotionRefinementComparison(
+                start,
+                end,
+                shot.refinement_reason,
+                before,
+                after,
+                len(shot.protected_regions),
+                sum(region.eye_midpoint_y is not None for region in shot.protected_regions),
+                _worsened(prior, selected),
+                prior,
+                selected,
+                measure_motion(before, timestamps[start:end], crop_height),
+                measure_motion(after, timestamps[start:end], crop_height),
+            )
+        )
+    return tuple(results)
 
 
 def compare_crop_paths(

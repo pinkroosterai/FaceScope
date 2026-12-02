@@ -26,7 +26,7 @@ from facescope.rationals import (
     require_strict_int,
 )
 
-PLAN_SCHEMA_VERSION: Final[int] = 3
+PLAN_SCHEMA_VERSION: Final[int] = 4
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
@@ -51,6 +51,17 @@ class CompositionReason(StrEnum):
     MOVING_UNCHANGED = "moving_unchanged"
     NO_USABLE_EYES = "no_usable_eyes"
     NO_IMPROVEMENT = "no_improvement"
+
+
+class RefinementReason(StrEnum):
+    """Result of refining an already-moving AUTO path."""
+
+    ADJUSTED = "adjusted"
+    NO_USABLE_EYES = "no_usable_eyes"
+    NO_IMPROVEMENT = "no_improvement"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    SOLVER_FAILED = "solver_failed"
+    INVALID_CANDIDATE = "invalid_candidate"
 
 
 class CropReason(StrEnum):
@@ -185,6 +196,8 @@ class ShotPlan:
     applied_tops: tuple[int, ...] = ()
     composition_reason: CompositionReason | None = None
     composed_top: int | None = None
+    refinement_reason: RefinementReason | None = None
+    original_motion_tops: tuple[int, ...] = ()
 
     def crop_at_frame(self, frame_index: int) -> AppliedRect:
         """Return the applied rectangle at a presentation frame in this validated shot."""
@@ -213,6 +226,7 @@ class CropPlan:
     policy: PlanningPolicy = PlanningPolicy.STATIC_ONLY
     profile_id: str | None = None
     composition_profile_id: str | None = None
+    refinement_profile_id: str | None = None
 
     def shot_at_frame(self, frame_index: int) -> ShotPlan:
         """Find the shot containing a presentation frame in this validated plan."""
@@ -371,6 +385,7 @@ def _validate_shot(
     crop_height: int,
     policy: PlanningPolicy,
     composition_enabled: bool,
+    refinement_enabled: bool,
 ) -> int:
     prefix = f"shots[{index}]"
     start = require_non_negative_int(shot.start_frame, field=f"{prefix}.start_frame")
@@ -437,6 +452,26 @@ def _validate_shot(
     elif shot.composed_top is not None:
         raise PlanValidationError(f"{prefix}.composed_top requires an adjusted composition")
 
+    refinement = cast(object, shot.refinement_reason)
+    if refinement_enabled and dynamic:
+        if not isinstance(refinement, RefinementReason):
+            raise PlanValidationError(f"{prefix}.refinement_reason required for moving refinement")
+    elif refinement is not None:
+        raise PlanValidationError(f"{prefix}.refinement_reason requires enabled moving refinement")
+    if refinement == RefinementReason.ADJUSTED:
+        field = f"{prefix}.original_motion_tops"
+        original = shot.original_motion_tops
+        if len(original) != end - start:
+            raise PlanValidationError(f"{field} must cover every shot frame")
+        legal = legal_crop_tops(source_geom, crop_height)
+        for offset, raw_top in enumerate(original):
+            if require_strict_int(raw_top, field=f"{field}[{offset}]") not in legal:
+                raise PlanValidationError(f"{field}[{offset}] is out of bounds or off-grid")
+        if original == shot.applied_tops or all(top == original[0] for top in original):
+            raise PlanValidationError(f"{field} must be a different moving path")
+    elif shot.original_motion_tops:
+        raise PlanValidationError(f"{prefix}.original_motion_tops requires adjusted refinement")
+
     has_eyes = False
     for reg_idx, reg in enumerate(shot.protected_regions):
         reg_prefix = f"{prefix}.protected_regions[{reg_idx}]"
@@ -457,8 +492,12 @@ def _validate_shot(
         if reg.eye_midpoint_y is not None:
             field = f"{reg_prefix}.eye_midpoint_y"
             eye_y = require_non_negative_rational(reg.eye_midpoint_y, field=field)
-            if not composition_enabled or not r_top <= eye_y < r_bottom:
-                raise PlanValidationError(f"{field} requires composition and must lie in the box")
+            if not (composition_enabled or (refinement_enabled and dynamic)) or not (
+                r_top <= eye_y < r_bottom
+            ):
+                raise PlanValidationError(
+                    f"{field} requires composition evidence and must lie in the box"
+                )
             has_eyes = True
         require_positive_rational(reg.weight, field=f"{reg_prefix}.weight")
         conf = require_positive_rational(reg.confidence, field=f"{reg_prefix}.confidence")
@@ -470,6 +509,13 @@ def _validate_shot(
     if composition_enabled and not dynamic:
         if has_eyes == (reason == CompositionReason.NO_USABLE_EYES):
             raise PlanValidationError(f"{prefix}.composition_reason and eye evidence disagree")
+
+    if (
+        refinement_enabled
+        and dynamic
+        and has_eyes == (refinement == RefinementReason.NO_USABLE_EYES)
+    ):
+        raise PlanValidationError(f"{prefix}.refinement_reason and eye evidence disagree")
 
     for clip_idx, clip in enumerate(shot.clipped_observations):
         clip_prefix = f"{prefix}.clipped_observations[{clip_idx}]"
@@ -535,6 +581,11 @@ def validate_crop_plan(plan: CropPlan) -> None:
     if plan.composition_profile_id is not None:
         _validate_non_empty_token(plan.composition_profile_id, field="composition_profile_id")
 
+    if plan.refinement_profile_id is not None:
+        _validate_non_empty_token(plan.refinement_profile_id, field="refinement_profile_id")
+        if plan.policy != PlanningPolicy.AUTO:
+            raise PlanValidationError("refinement profile requires AUTO policy")
+
     crop_height = select_crop_height(plan.source_geometry, plan.target.dar)
     expected_start = 0
     for idx, shot in enumerate(plan.shots):
@@ -546,6 +597,7 @@ def validate_crop_plan(plan: CropPlan) -> None:
             crop_height=crop_height,
             policy=plan.policy,
             composition_enabled=plan.composition_profile_id is not None,
+            refinement_enabled=plan.refinement_profile_id is not None,
         )
 
     if expected_start != plan.source_geometry.frame_count:
@@ -613,6 +665,10 @@ def plan_to_dict(plan: CropPlan) -> dict[str, object]:
             shot_dict["composition_reason"] = shot.composition_reason.value
         if shot.composed_top is not None:
             shot_dict["composed_top"] = shot.composed_top
+        if shot.refinement_reason is not None:
+            shot_dict["refinement_reason"] = shot.refinement_reason.value
+        if shot.original_motion_tops:
+            shot_dict["original_motion_tops"] = list(shot.original_motion_tops)
         if shot.protected_regions:
             shot_dict["protected_regions"] = [
                 {
@@ -671,6 +727,8 @@ def plan_to_dict(plan: CropPlan) -> dict[str, object]:
         payload["profile_id"] = plan.profile_id
     if plan.composition_profile_id is not None:
         payload["composition_profile_id"] = plan.composition_profile_id
+    if plan.refinement_profile_id is not None:
+        payload["refinement_profile_id"] = plan.refinement_profile_id
     return payload
 
 
@@ -778,7 +836,7 @@ def plan_from_dict(raw: object) -> CropPlan:
     root = _require_mapping(
         raw_root,
         field="plan",
-        allowed_keys=root_keys | {"profile_id", "composition_profile_id"},
+        allowed_keys=root_keys | {"profile_id", "composition_profile_id", "refinement_profile_id"},
         required_keys=root_keys,
     )
     raw_policy = root["policy"]
@@ -868,6 +926,8 @@ def plan_from_dict(raw: object) -> CropPlan:
             "applied_tops",
             "composition_reason",
             "composed_top",
+            "refinement_reason",
+            "original_motion_tops",
         }
     )
     rect_keys = frozenset({"left", "top", "right", "bottom"})
@@ -957,6 +1017,28 @@ def plan_from_dict(raw: object) -> CropPlan:
             if "composed_top" in s_obj
             else None
         )
+        refinement_reason = None
+        if "refinement_reason" in s_obj:
+            value = s_obj["refinement_reason"]
+            if not isinstance(value, str):
+                raise PlanValidationError(f"{s_field}.refinement_reason must be a string")
+            try:
+                refinement_reason = RefinementReason(value)
+            except ValueError as exc:
+                raise PlanValidationError(
+                    f"{s_field}.refinement_reason unknown: {value!r}"
+                ) from exc
+        original_motion_tops: tuple[int, ...] = ()
+        if "original_motion_tops" in s_obj:
+            field = f"{s_field}.original_motion_tops"
+            if refinement_reason != RefinementReason.ADJUSTED:
+                raise PlanValidationError(f"{field} requires adjusted refinement")
+            original_motion_tops = tuple(
+                require_strict_int(top, field=f"{field}[{offset}]")
+                for offset, top in enumerate(
+                    _require_list(s_obj["original_motion_tops"], field=field)
+                )
+            )
         shots.append(
             ShotPlan(
                 start_frame=require_non_negative_int(
@@ -973,6 +1055,8 @@ def plan_from_dict(raw: object) -> CropPlan:
                 applied_tops=applied_tops,
                 composition_reason=composition_reason,
                 composed_top=composed_top,
+                refinement_reason=refinement_reason,
+                original_motion_tops=original_motion_tops,
             )
         )
 
@@ -990,6 +1074,11 @@ def plan_from_dict(raw: object) -> CropPlan:
                 root["composition_profile_id"], field="composition_profile_id"
             )
             if "composition_profile_id" in root
+            else None
+        ),
+        refinement_profile_id=(
+            _validate_non_empty_token(root["refinement_profile_id"], field="refinement_profile_id")
+            if "refinement_profile_id" in root
             else None
         ),
     )

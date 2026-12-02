@@ -24,7 +24,9 @@ from facescope.plan import (
     CropReason,
     GridSpec,
     PlanningPolicy,
+    RefinementReason,
     ShotPlan,
+    ShotStrategy,
     validate_crop_plan,
 )
 from facescope.planner import (
@@ -35,8 +37,11 @@ from facescope.planner import (
     plan_static_shots,
     refine_fixed_shot,
     select_applied_shot,
+    select_refined_motion,
 )
-from facescope.solver import solve_shot_candidate
+from facescope.solver import solve_refined_candidate, solve_shot_candidate
+
+REFINEMENT_PROFILE_ID = "moving-composition-trial-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,31 +90,74 @@ def _apply_motion(
     return plan
 
 
-def _apply_composition(baseline: CropPlan, observations: Sequence[FaceObservation]) -> CropPlan:
+def _attach_eyes(
+    baseline: CropPlan, observations: Sequence[FaceObservation], *, fixed: bool
+) -> CropPlan:
     eye_heights = {
         (obs.frame_index, obs.track_id): (obs.eyes[0][1] + obs.eyes[1][1]) / 2
         for obs in observations
         if obs.eyes is not None
     }
     shots = tuple(
-        refine_fixed_shot(
-            replace(
-                shot,
-                protected_regions=tuple(
-                    replace(
-                        region,
-                        eye_midpoint_y=eye_heights.get((region.frame_index, region.track_id)),
-                    )
-                    for region in shot.protected_regions
-                ),
+        replace(
+            shot,
+            protected_regions=tuple(
+                replace(
+                    region, eye_midpoint_y=eye_heights.get((region.frame_index, region.track_id))
+                )
+                for region in shot.protected_regions
             ),
-            baseline.source_geometry,
         )
+        if fixed or shot.strategy == ShotStrategy.DYNAMIC
+        else shot
         for shot in baseline.shots
     )
-    plan = replace(baseline, shots=shots, composition_profile_id=COMPOSITION_PROFILE_ID)
-    validate_crop_plan(plan)
-    return plan
+    return replace(baseline, shots=shots)
+
+
+def _apply_refinement(
+    baseline: CropPlan, inspected: InspectedSource, profile: MotionProfile, *, strict: bool
+) -> CropPlan:
+    shots: list[ShotPlan] = []
+    geom = baseline.source_geometry
+    for shot in baseline.shots:
+        if shot.strategy != ShotStrategy.DYNAMIC:
+            shots.append(shot)
+            continue
+        selected = shot
+        if not any(reg.eye_midpoint_y is not None for reg in shot.protected_regions):
+            reason = RefinementReason.NO_USABLE_EYES
+        else:
+            times = inspected.frame_pts_times[shot.start_frame : shot.end_frame_exclusive]
+            try:
+                rows = solve_refined_candidate(shot, geom, times, profile)
+                if rows is None:
+                    reason = RefinementReason.BUDGET_EXHAUSTED
+                else:
+                    selected = select_refined_motion(shot, rows, geom, times, profile)
+                    reason = (
+                        RefinementReason.NO_IMPROVEMENT
+                        if selected is shot
+                        else RefinementReason.ADJUSTED
+                    )
+            except (SolverError, InvalidCandidateError) as exc:
+                if strict:
+                    raise
+                reason = (
+                    RefinementReason.SOLVER_FAILED
+                    if isinstance(exc, SolverError)
+                    else RefinementReason.INVALID_CANDIDATE
+                )
+        shots.append(
+            replace(
+                selected,
+                refinement_reason=reason,
+                original_motion_tops=shot.applied_tops
+                if reason == RefinementReason.ADJUSTED
+                else (),
+            )
+        )
+    return replace(baseline, shots=tuple(shots), refinement_profile_id=REFINEMENT_PROFILE_ID)
 
 
 def plan_video(
@@ -128,6 +176,7 @@ def plan_video(
     motion_profile: MotionProfile | None = None,
     strict: bool = False,
     composition: bool = False,
+    refine_motion: bool = False,
 ) -> PlanningResult:
     """Analyze media once and plan. Strict mode raises on optimization failures only."""
     if not isinstance(cast(object, policy), PlanningPolicy):
@@ -143,6 +192,10 @@ def plan_video(
         raise PlanValidationError("strict must be a bool")
     if not isinstance(cast(object, composition), bool):
         raise PlanValidationError("composition must be a bool")
+    if not isinstance(cast(object, refine_motion), bool):
+        raise PlanValidationError("refine_motion must be a bool")
+    if refine_motion and policy != PlanningPolicy.AUTO:
+        raise PlanValidationError("refine_motion requires AUTO policy")
     resolved_grid = GridSpec(x_step=2, y_step=2) if output_grid is None else output_grid
     inspected = inspect_mkv_source(source_path)
 
@@ -171,8 +224,17 @@ def plan_video(
     )
     if motion_profile is not None:
         plan = _apply_motion(plan, inspected, motion_profile, strict=strict)
+    if composition or refine_motion:
+        plan = _attach_eyes(plan, observations, fixed=composition)
     if composition:
-        plan = _apply_composition(plan, observations)
+        plan = replace(
+            plan,
+            shots=tuple(refine_fixed_shot(shot, plan.source_geometry) for shot in plan.shots),
+            composition_profile_id=COMPOSITION_PROFILE_ID,
+        )
+    if refine_motion and motion_profile is not None:
+        plan = _apply_refinement(plan, inspected, motion_profile, strict=strict)
+    validate_crop_plan(plan)
     return PlanningResult(
         plan=plan,
         inspected=inspected,

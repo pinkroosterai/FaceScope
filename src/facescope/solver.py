@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Sequence
 from fractions import Fraction
 from itertools import pairwise
+from math import ceil, floor
 
 import numpy as np
 from numpy.typing import NDArray
 
 from facescope.errors import SolverError
 from facescope.motion import MotionProfile
-from facescope.plan import ShotPlan, SourceGeometry
+from facescope.plan import ProtectedRegionEvidence, ShotPlan, SourceGeometry
+from facescope.planner import composition_loss
 
 # Bound memory and work on pathological combinations of grid, timing and speed.
 _MAX_BACKPOINTERS = 24_000_000  # 96 MB of int32 backpointers
@@ -121,4 +124,96 @@ def solve_shot_candidate(
         row -= d - offset
         tops.append(row * step)
         d, b = b, parent
+    return tuple(reversed(tops))
+
+
+_MAX_REFINEMENT_BACKPOINTERS = 2_000_000
+_MAX_REFINEMENT_TRANSITIONS = 12_000_000
+_MAX_REFINEMENT_SCORE_WORK = 250_000
+
+
+def solve_refined_candidate(
+    shot: ShotPlan,
+    geometry: SourceGeometry,
+    timestamps: Sequence[Fraction],
+    profile: MotionProfile,
+) -> tuple[int, ...] | None:
+    """Search composition on the protected moving grid; None means the budget is exceeded."""
+    count = len(timestamps)
+    height, step = int(shot.crop.height), geometry.grid.y_step
+    width = (geometry.stored_height - height) // step + 1
+    if count < 2 or count != len(shot.applied_tops):
+        raise SolverError("Refinement requires one timestamp and baseline row per shot frame")
+    if (count + len(shot.protected_regions)) * width > _MAX_REFINEMENT_SCORE_WORK:
+        return None
+    intervals = [b - a for a, b in pairwise(timestamps)]
+    if any(dt <= 0 for dt in intervals):
+        raise SolverError("Refinement timestamps must strictly increase")
+    distance = Fraction(step, height)
+    bounds = [min(width - 1, int(profile.max_speed * dt / distance)) for dt in intervals]
+    offset = max(bounds)
+    axis = 2 * offset + 1
+    if (
+        count * width * axis > _MAX_REFINEMENT_BACKPOINTERS
+        or count * width * axis**2 > _MAX_REFINEMENT_TRANSITIONS
+    ):
+        return None
+
+    regions: dict[int, list[ProtectedRegionEvidence]] = defaultdict(list)
+    for box in shot.protected_regions:
+        regions[box.frame_index - shot.start_frame].append(box)
+
+    def losses(frame: int) -> NDArray[np.float64]:
+        original = shot.applied_tops[frame]
+        low, high = 0, width - 1
+        boxes = regions[frame]
+        for box in boxes:
+            overlap = min(box.bottom, original + height) - max(box.top, original)
+            if overlap > 0:
+                low = max(low, ceil((box.top + overlap - height) / step))
+                high = min(high, floor((box.bottom - overlap) / step))
+        row_costs = np.full(width, np.inf, dtype=np.float64)
+        for row in range(low, high + 1):
+            row_costs[row] = float(
+                composition_loss(boxes, row * step, height, geometry.stored_height)
+            )
+        return row_costs
+
+    initial, second = losses(0), losses(1)
+    previous = np.full((width, axis), np.inf, dtype=np.float64)
+    back = np.full((count, width, axis), -1, dtype=np.int32)
+    for delta in range(-bounds[0], bounds[0] + 1):
+        dst, src = _shift_slices(width, delta)
+        previous[dst, delta + offset] = initial[src] + second[dst]
+
+    for frame in range(2, count):
+        costs = losses(frame)
+        current = np.full_like(previous, np.inf)
+        dt, previous_dt = intervals[frame - 1], intervals[frame - 2]
+        delta_v_limit = profile.max_acceleration * (dt + previous_dt) / 2
+        for delta in range(-bounds[frame - 1], bounds[frame - 1] + 1):
+            dst, src = _shift_slices(width, delta)
+            velocity = delta * distance / dt
+            best = current[dst, delta + offset]
+            parents = back[frame, dst, delta + offset]
+            for prior in range(-bounds[frame - 2], bounds[frame - 2] + 1):
+                if abs(velocity - prior * distance / previous_dt) > delta_v_limit:
+                    continue
+                proposal = previous[src, prior + offset] + costs[dst]
+                improves = proposal < best
+                best[improves] = proposal[improves]
+                parents[improves] = prior + offset
+        previous = current
+
+    row, move = map(int, np.unravel_index(previous.argmin(), previous.shape))
+    if not np.isfinite(previous[row, move]):
+        raise SolverError("Refinement returned no finite path despite a feasible baseline")
+    tops = [row * step]
+    for frame in range(count - 1, 0, -1):
+        parent = int(back[frame, row, move])
+        row -= move - offset
+        tops.append(row * step)
+        if frame > 1 and parent < 0:
+            raise SolverError("Refinement returned an incomplete path")
+        move = parent
     return tuple(reversed(tops))

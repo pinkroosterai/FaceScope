@@ -100,6 +100,27 @@ render_comparison_video(plan, source, Path("output/composition_compare.mkv"), co
 
 Play the comparison at normal speed to judge eye placement and visible headroom, including close-ups and multi-person shots. Save and replay the selected plan as above; replay uses the recorded crop and does not need the detector or recompute composition.
 
+## Optional composition for moving crops
+
+Pass `refine_motion=True` with `PlanningPolicy.AUTO` to refine only shots that AUTO already chose to move. The option is off by default and independent of `composition=True`, which applies only to fixed shots. Both use eye points from the same detection pass.
+
+A refined path must improve the composition score without reducing retention for any observed face. It must still pass AUTO's selection checks against the best fixed crop and stay within the configured speed and acceleration limits. Travel and jerk can increase even when these checks pass. If no valid improvement is found, the eyes are unusable, or the refinement reaches its work budget, the original AUTO path is kept. Internal refinement errors raise in strict mode; otherwise the original path is kept and the reason recorded.
+
+```python
+from facescope import compare_motion_refinement
+
+planning = plan_video(source, model_path=model, policy=PlanningPolicy.AUTO, refine_motion=True)
+plan = planning.plan
+for shot in compare_motion_refinement(plan, planning.inspected):
+    print(shot.start_frame, shot.end_frame_exclusive, shot.reason)
+    print(shot.baseline_motion.travel, shot.selected_motion.travel)
+
+# Original AUTO path on the left, selected path on the right.
+render_comparison_video(plan, source, Path("output/motion_compare.mkv"), refinement_pair=True)
+```
+
+Save and replay the selected plan as above; replay uses the recorded rows without rerunning detection or refinement.
+
 ## Short review procedure
 
 1. Use distinct short excerpts: a moving person whose face is clipped by **best static**, not merely by center crop, and a stationary dialogue control. Keep them separate from any excerpts used to tune a profile.

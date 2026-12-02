@@ -21,6 +21,7 @@ from facescope import (
     AdaptiveCutDetector,
     AnalysisError,
     CompositionReason,
+    CropPlan,
     CropReason,
     FaceObservation,
     GridSpec,
@@ -31,6 +32,7 @@ from facescope import (
     PlanningPolicy,
     PlanValidationError,
     RawDetection,
+    RefinementReason,
     ShotPlan,
     SolverError,
     SourceGeometry,
@@ -221,6 +223,90 @@ def test_composition_runs_after_policy_selection(
     assert loaded.shots[1].crop == baseline.shots[1].crop
     assert loaded.shots[1].composition_reason == CompositionReason.ADJUSTED
     assert {loaded.crop_at_frame(i).top for i in range(30, 35)} == {38}
+
+
+@pytest.mark.parametrize("composition", [False, True])
+def test_refinement_changes_only_moving_rows(
+    stand_up: tuple[Path, list[FaceObservation]],
+    monkeypatch: pytest.MonkeyPatch,
+    composition: bool,
+) -> None:
+    path, observations = stand_up
+    calls = 0
+
+    def analyze(
+        *_args: object, **_kwargs: object
+    ) -> tuple[tuple[tuple[int, int], ...], list[FaceObservation]]:
+        nonlocal calls
+        calls += 1
+        return ((0, 30), (30, 35)), [
+            replace(obs, eyes=((Fraction(66), obs.top + 8), (Fraction(84), obs.top + 8)))
+            for obs in observations
+        ]
+
+    monkeypatch.setattr(pipeline, "analyze_video", analyze)
+
+    def plan(*, refine: bool = True, strict: bool = True) -> CropPlan:
+        return plan_video(
+            path,
+            policy=PlanningPolicy.AUTO,
+            motion_profile=_TRIAL_PROFILE,
+            composition=composition,
+            refine_motion=refine,
+            strict=strict,
+        ).plan
+
+    original = plan(refine=False)
+    refined = plan()
+    assert calls == 2
+    assert refined.shots[1] == original.shots[1]
+    assert refined.shots[0].refinement_reason == RefinementReason.ADJUSTED
+    assert refined.shots[0].original_motion_tops == original.shots[0].applied_tops
+    assert refined.shots[0].applied_tops != original.shots[0].applied_tops
+    assert refined.shots[0].crop == original.shots[0].crop
+    assert load_plan_json(dump_plan_json(refined)) == refined
+
+    def budgeted(*_args: object) -> None:
+        return None
+
+    def off_grid(*_args: object) -> tuple[int, ...]:
+        return (1,) * 30
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "solve_refined_candidate", budgeted)
+        budget = plan()
+        assert budget.shots[0].refinement_reason == RefinementReason.BUDGET_EXHAUSTED
+        assert budget.shots[0].applied_tops == original.shots[0].applied_tops
+        assert load_plan_json(dump_plan_json(budget)) == budget
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline, "solve_refined_candidate", off_grid)
+        with pytest.raises(InvalidCandidateError, match="off-grid"):
+            plan()
+        invalid = plan(strict=False)
+        assert invalid.shots[0].refinement_reason == RefinementReason.INVALID_CANDIDATE
+        assert invalid.shots[0].applied_tops == original.shots[0].applied_tops
+
+    def broken(*_args: object) -> tuple[int, ...]:
+        raise SolverError("refinement test error")
+
+    monkeypatch.setattr(pipeline, "solve_refined_candidate", broken)
+    with pytest.raises(SolverError, match="refinement test error"):
+        plan()
+    fallback = plan(strict=False)
+    assert fallback.shots[0].refinement_reason == RefinementReason.SOLVER_FAILED
+    assert fallback.shots[0].applied_tops == original.shots[0].applied_tops
+    with pytest.raises(PlanValidationError, match="requires AUTO"):
+        plan_video(path, refine_motion=True)
+    with pytest.raises(InspectionError):
+        plan_video(path.with_name("missing.mkv"), policy=PlanningPolicy.AUTO, refine_motion=True)
+
+    def analyze_without_eyes(
+        *_args: object, **_kwargs: object
+    ) -> tuple[tuple[tuple[int, int], ...], list[FaceObservation]]:
+        return ((0, 30), (30, 35)), observations
+
+    monkeypatch.setattr(pipeline, "analyze_video", analyze_without_eyes)
+    assert plan().shots[0].refinement_reason == RefinementReason.NO_USABLE_EYES
 
 
 def test_auto_fallbacks_and_invalid_inputs(

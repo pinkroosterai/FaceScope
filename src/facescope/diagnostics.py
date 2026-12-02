@@ -232,12 +232,47 @@ def render_composition_frame(
     if plan.composition_profile_id is None:
         raise PlanValidationError("Composition comparison requires a composition plan")
     shot = plan.shot_at_frame(frame_index)
+    moving = shot.original_motion_tops or shot.applied_tops
+    selected = (
+        moving[frame_index - shot.start_frame]
+        if moving
+        else int(shot.crop_at_frame(frame_index).top)
+    )
+    baseline = selected if moving else int(shot.crop.top)
+    return _placement_pair(
+        frame_bgr, frame_index, plan, shot, (("Phase 2", baseline), ("Composition", selected))
+    )
+
+
+def render_motion_refinement_frame(
+    frame_bgr: NDArray[np.uint8], *, frame_index: int, plan: CropPlan
+) -> NDArray[np.uint8]:
+    """Show original AUTO and applied rows from the same source frame."""
+    if plan.refinement_profile_id is None:
+        raise PlanValidationError("Motion refinement comparison requires a refinement plan")
+    shot = plan.shot_at_frame(frame_index)
     selected = int(shot.crop_at_frame(frame_index).top)
-    baseline = selected if shot.applied_tops else int(shot.crop.top)
+    baseline = (
+        shot.original_motion_tops[frame_index - shot.start_frame]
+        if shot.original_motion_tops
+        else selected
+    )
+    return _placement_pair(
+        frame_bgr, frame_index, plan, shot, (("Original AUTO", baseline), ("Refined", selected))
+    )
+
+
+def _placement_pair(
+    frame_bgr: NDArray[np.uint8],
+    frame_index: int,
+    plan: CropPlan,
+    shot: ShotPlan,
+    placements: tuple[tuple[str, int], tuple[str, int]],
+) -> NDArray[np.uint8]:
     height = plan.target.output_height
     width = plan.target.output_width
     panels: list[NDArray[np.uint8]] = []
-    for label, top in (("Phase 2", baseline), ("Composition", selected)):
+    for label, top in placements:
         crop = frame_bgr[top : top + int(shot.crop.height)]
         panel = cv2.resize(crop, (width, height), interpolation=cv2.INTER_AREA)
         cv2.putText(
@@ -263,12 +298,17 @@ def render_comparison_video(
     crf: int = 18,
     four_paths: bool = False,
     composition_pair: bool = False,
+    refinement_pair: bool = False,
 ) -> Path:
     """Render a synchronized comparison at nominal frame rate, separate from clean replay."""
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
         raise RenderError("Missing 'ffmpeg' on PATH")
 
+    if refinement_pair and (four_paths or composition_pair or plan.refinement_profile_id is None):
+        raise PlanValidationError(
+            "Refinement pair requires a refinement plan and no other panel mode"
+        )
     if composition_pair and (four_paths or plan.composition_profile_id is None):
         raise PlanValidationError("Composition pair requires a composition plan and no four_paths")
 
@@ -300,6 +340,8 @@ def render_comparison_video(
 
         def panel_for(frame: NDArray[np.uint8], index: int) -> NDArray[np.uint8]:
             nonlocal shot_index
+            if refinement_pair:
+                return render_motion_refinement_frame(frame, frame_index=index, plan=plan)
             if composition_pair:
                 return render_composition_frame(frame, frame_index=index, plan=plan)
             if not four_paths:

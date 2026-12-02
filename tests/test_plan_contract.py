@@ -23,6 +23,7 @@ from facescope import (
     PlanValidationError,
     PlanVersionError,
     ProtectedRegionEvidence,
+    RefinementReason,
     ShotPlan,
     ShotStrategy,
     SourceGeometry,
@@ -282,7 +283,7 @@ def test_equal_dar_requires_no_vertical_crop() -> None:
         validate_crop_plan(cropped)
 
 
-@pytest.mark.parametrize("bad_version", [0, 1, 2, 4, -1, "3", True, 3.0, None])
+@pytest.mark.parametrize("bad_version", [0, 1, 2, 3, 5, -1, "4", True, 4.0, None])
 def test_unknown_or_malformed_version_rejected(bad_version: object) -> None:
     payload = plan_to_dict(_sample_anamorphic_plan())
     payload["schema_version"] = bad_version
@@ -542,6 +543,46 @@ def test_inconsistent_composition_payload_rejected(field: str, value: object) ->
     shots = payload["shots"]
     assert isinstance(shots, list)
     shots[1][field] = value
+    with pytest.raises(PlanValidationError):
+        plan_from_dict(payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("original_motion_tops", []),
+        ("original_motion_tops", [0, 0, 2, 4, 6, 6]),
+        ("original_motion_tops", [0, 0, 2, 4, 6, 1]),
+        ("original_motion_tops", [0, 0, 2, 4, 6, 114]),
+        ("refinement_reason", "no_usable_eyes"),
+        ("refinement_reason", "unknown"),
+    ],
+)
+def test_inconsistent_refinement_rejected(field: str, value: object) -> None:
+    base = _sample_mixed_plan()
+    empty, fixed, moving = base.shots
+    refined = replace(
+        base,
+        refinement_profile_id="test",
+        shots=(
+            empty,
+            fixed,
+            replace(
+                moving,
+                refinement_reason=RefinementReason.ADJUSTED,
+                original_motion_tops=(0, 2, 2, 4, 6, 6),
+                protected_regions=tuple(
+                    replace(r, eye_midpoint_y=(r.top + r.bottom) / 2)
+                    for r in moving.protected_regions
+                ),
+            ),
+        ),
+    )
+    payload = plan_to_dict(refined)
+    assert plan_from_dict(payload) == refined
+    shots = payload["shots"]
+    assert isinstance(shots, list)
+    shots[2][field] = value
     with pytest.raises(PlanValidationError):
         plan_from_dict(payload)
 

@@ -9,6 +9,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
+import pytest
 from numpy.typing import NDArray
 
 from facescope import (
@@ -19,13 +20,17 @@ from facescope import (
     FaceObservation,
     GridSpec,
     ImportanceWeights,
+    InspectedSource,
     PlanningPolicy,
     RawDetection,
+    RefinementReason,
     SourceGeometry,
     SourceIdentity,
+    SourceMismatchError,
     StreamIdentity,
     compare_composition,
     compare_crop_paths,
+    compare_motion_refinement,
     draw_debug_overlay,
     evaluate_crop_plan,
     plan_static_shots,
@@ -34,8 +39,10 @@ from facescope import (
     render_comparison_video,
     render_composition_frame,
     render_four_path_frame,
+    render_motion_refinement_frame,
     replay_crop_plan,
 )
+from facescope.inspection import ColorInterpretation
 from facescope.planner import select_applied_shot
 
 
@@ -263,6 +270,64 @@ def test_four_paths_share_frames_and_ignore_cut_travel_and_missing_faces() -> No
     assert empty.baseline.retention is None and empty.selected.eye_deviation is None
     pair = render_composition_frame(source, frame_index=4, plan=composed)
     assert np.array_equal(pair[24:, :160], pair[24:, 160:])
+
+    # The refinement pair is a different comparison; fixed-composition panels must not include it.
+    moving_shot = composed.shots[0]
+    refined = replace(
+        composed,
+        refinement_profile_id="fixture",
+        shots=(
+            replace(
+                moving_shot,
+                refinement_reason=RefinementReason.ADJUSTED,
+                original_motion_tops=moving_shot.applied_tops,
+                applied_tops=(0, 0, 0, 0, 66, 66),
+                protected_regions=tuple(
+                    replace(r, bottom=Fraction(156), eye_midpoint_y=Fraction(150))
+                    if r.frame_index >= 4
+                    else r
+                    for r in moving_shot.protected_regions
+                ),
+            ),
+            composed.shots[1],
+        ),
+    )
+    facts = InspectedSource(
+        Path("fixture.mkv"),
+        plan.source,
+        plan.stream,
+        geom,
+        "yuv420p",
+        Fraction(1),
+        Fraction(1, 1000),
+        Fraction(0),
+        Fraction(0),
+        times,
+        ColorInterpretation(None, None, None, None, None, None),
+        (),
+        (),
+    )
+    (report,) = compare_motion_refinement(refined, facts)
+    assert report.baseline_tops == (0, 0, 0, 0, 70, 70)
+    assert report.selected_tops == (0, 0, 0, 0, 66, 66)
+    assert report.observation_count == 5 and report.usable_eye_count == 2
+    assert report.baseline.eye_deviation == Fraction(7, 144)
+    assert report.selected.eye_deviation == Fraction(1, 240)
+    assert report.selected.loss < report.baseline.loss
+    assert report.worsened_observation_count == 0
+    assert report.baseline.retention == report.selected.retention == 1
+    assert report.baseline_motion.travel == 70 and report.selected_motion.travel == 66
+    assert report.selected_motion.peak_speed == Fraction(11, 30)
+    a, _ = compare_composition(refined)
+    assert a.baseline_tops == a.selected_tops == report.baseline_tops
+    pair = render_motion_refinement_frame(source, frame_index=4, plan=refined)
+    assert (pair[32, 90, 0], pair[32, 250, 0]) == (102, 98)
+    pair = render_composition_frame(source, frame_index=4, plan=refined)
+    assert np.array_equal(pair[24:, :160], pair[24:, 160:])
+    with pytest.raises(SourceMismatchError):
+        compare_motion_refinement(
+            refined, replace(facts, source_identity=SourceIdentity("other", 1))
+        )
 
 
 def test_composition_comparison_reports_exact_metrics_and_keeps_best_static_label() -> None:
