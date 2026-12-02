@@ -70,6 +70,28 @@ raises `CancelledError`, reaps active media processes, and prevents publication 
 partial replay. Python work checks cooperatively; a caller-supplied detector or a
 solver call cannot be interrupted mid-call. Keep both hooks fast and non-blocking.
 
+## Long inputs
+
+`inspect_mkv_source`, `plan_video`, and `replay_crop_plan` accept an optional
+positive `max_frames`. There is no default decoded-frame limit. Inspection
+stops on the first frame over the limit; replay also rejects an oversized plan
+before encoding. Unset does not mean unlimited RAM or disk.
+
+Planning spills detections to a temporary file (1 MiB per frame record, 4 GiB
+total). Shots through 3,600 frames retain their normal evidence. For longer
+shots, planning considers the first frame with qualifying detections from each
+of 128 equal-duration bins. The shot keeps its real boundaries and one fixed
+crop; AUTO records `analysis_window_exceeded` instead of trying motion. Sampled
+evidence can miss brief changes. The lower-level `analyze_video` still returns
+all its observations in memory. A custom cutter can retain its own frame data;
+FaceScope cannot bound that caller's memory.
+
+Frame and packet probe records stream individually (1 MiB per record); small
+inventory probes retain a 96 MiB capture ceiling. Timestamps, retained plan
+evidence and motion paths can still grow with the input. FFmpeg can also retain
+the crop command schedule internally. See [release checks](RELEASE_CHECKS.md#opt-in-long-video-benchmark)
+for the measurement protocol.
+
 ## Save and replay without the detector
 
 ```python

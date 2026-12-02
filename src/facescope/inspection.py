@@ -7,19 +7,22 @@ import json
 import os
 import re
 import shutil
-from collections.abc import Callable, Mapping
+from array import array
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from enum import StrEnum
 from fractions import Fraction
 from itertools import pairwise
 from pathlib import Path
-from typing import cast
+from typing import cast, overload
 
 from facescope._limits import (
     MAX_MEDIA_PIXELS,
     MAX_MEDIA_SIDE,
     MAX_PROBE_BYTES,
     check_frame_count,
+    check_frame_limit,
     check_media_raster,
 )
 from facescope._media import media_pipe, run_media
@@ -83,6 +86,37 @@ class ChapterInfo:
     title: str | None
 
 
+class _PresentationTimes(Sequence[Fraction]):
+    """Read-only view of the exact microsecond clock reported by ffprobe."""
+
+    def __init__(self, ticks: array[int]) -> None:
+        self._ticks = ticks
+
+    def __len__(self) -> int:
+        return len(self._ticks)
+
+    @overload
+    def __getitem__(self, index: int) -> Fraction: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> tuple[Fraction, ...]: ...
+
+    def __getitem__(self, index: int | slice) -> Fraction | tuple[Fraction, ...]:
+        if isinstance(index, slice):
+            return tuple(Fraction(tick, 1_000_000) for tick in self._ticks[index])
+        return Fraction(self._ticks[index], 1_000_000)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _PresentationTimes):
+            return self._ticks == other._ticks
+        if isinstance(other, tuple):
+            values = cast(tuple[object, ...], other)
+            return len(self) == len(values) and all(
+                a == b for a, b in zip(self, values, strict=True)
+            )
+        return NotImplemented
+
+
 @dataclass(frozen=True, slots=True)
 class InspectedSource:
     """Verified D9-compliant MKV source facts for planning and replay."""
@@ -96,7 +130,7 @@ class InspectedSource:
     time_base: Fraction
     video_start_time: Fraction
     format_start_time: Fraction
-    frame_pts_times: tuple[Fraction, ...]
+    frame_pts_times: Sequence[Fraction]
     color: ColorInterpretation
     streams: tuple[ContainerStreamInfo, ...]
     chapters: tuple[ChapterInfo, ...]
@@ -134,6 +168,55 @@ def _run_ffprobe(
     if not isinstance(parsed, dict):
         raise error("ffprobe output root is not a JSON object")
     return cast(dict[str, object], parsed)
+
+
+_MAX_PROBE_RECORD_BYTES = 1024 * 1024
+
+
+def _probe_records(
+    ffprobe_bin: str,
+    args: list[str],
+    *,
+    section: str,
+    error: type[FaceScopeError] = InspectionError,
+    check: Callable[[], None] | None = None,
+) -> Generator[Mapping[str, object]]:
+    """Read one record at a time from the ffprobe pretty JSON writer's array."""
+    cmd = [ffprobe_bin, "-v", "error", *args, "-of", "json"]
+    with media_pipe(cmd, mode="read", error=error, stage="ffprobe", check=check) as pipe:
+        lines = (line for line in pipe.lines(_MAX_PROBE_RECORD_BYTES) if line.strip())
+        outer = f'    "{section}": ['.encode()
+        record = bytearray()
+        needs_record = False
+        has_record = False
+        try:
+            if next(lines, None) != b"{" or next(lines, None) != outer:
+                raise error(f"Missing ffprobe {section} array")
+            for line in lines:
+                if not record:
+                    if line == b"    ]" and not needs_record:
+                        break
+                    if line != b"        {" or (has_record and not needs_record):
+                        raise error(f"Malformed ffprobe {section} entry")
+                record.extend(line)
+                if len(record) > _MAX_PROBE_RECORD_BYTES:
+                    raise error(f"ffprobe {section} entry exceeds {_MAX_PROBE_RECORD_BYTES} bytes")
+                if line in (b"        }", b"        },"):
+                    needs_record = line.endswith(b",")
+                    if needs_record:
+                        record.pop()
+                    value: object = json.loads(record)
+                    if not isinstance(value, dict):
+                        raise error(f"Malformed ffprobe {section} entry")
+                    record.clear()
+                    has_record = True
+                    yield cast(dict[str, object], value)
+            else:
+                raise error(f"Truncated ffprobe {section} array")
+            if next(lines, None) != b"}" or next(lines, None) is not None:
+                raise error(f"Malformed ffprobe {section} trailer")
+        except (ValueError, RecursionError) as exc:
+            raise error(f"Invalid ffprobe {section} JSON: {exc}") from exc
 
 
 def _parse_ratio(raw: object, *, separator: str = "/") -> Fraction | None:
@@ -355,9 +438,13 @@ def _parse_chapters(raw_chapters: object) -> tuple[ChapterInfo, ...]:
 
 
 def inspect_mkv_source(
-    source_path: str | os.PathLike[str], *, check: Callable[[], None] | None = None
+    source_path: str | os.PathLike[str],
+    *,
+    max_frames: int | None = None,
+    check: Callable[[], None] | None = None,
 ) -> InspectedSource:
     """Inspect and validate a progressive CFR SDR MKV file against the D9 profile."""
+    check_frame_limit(max_frames, error=InspectionError)
     ffprobe_bin = preflight_inspection_capabilities()
     path = Path(source_path)
     if not path.is_file():
@@ -491,8 +578,8 @@ def inspect_mkv_source(
 
     stream_color = _extract_color(video, bits_raw=bits_raw)
 
-    # Decode all frames in presentation order to prove progressive, SDR, geometry, and CFR
-    frame_info = _run_ffprobe(
+    # Decode in presentation order to prove progressive, SDR, geometry, and CFR.
+    records = _probe_records(
         ffprobe_bin,
         [
             "-select_streams",
@@ -503,84 +590,87 @@ def inspect_mkv_source(
             "color_primaries,chroma_location:frame_tags=rotate:frame_side_data=side_data_type,rotation",
             str(path),
         ],
+        section="frames",
         check=check,
     )
-    raw_frames = frame_info.get("frames")
-    if not isinstance(raw_frames, list) or not raw_frames:
-        raise InspectionError(f"Video stream {stream_index} decoded 0 frames")
-    check_frame_count(len(cast(list[object], raw_frames)), error=InspectionError)
-
-    pts_times: list[Fraction] = []
-    frame_color_baseline: ColorInterpretation | None = None
-    for idx, raw_frame in enumerate(cast(list[object], raw_frames)):
-        if check is not None and idx % 128 == 0:
-            check()
-        if not isinstance(raw_frame, Mapping):
-            raise InspectionError(f"Malformed decoded frame entry at index {idx}")
-        frame = cast(Mapping[str, object], raw_frame)
-        _check_no_rotation(frame, context=f"frame {idx}")
-        _check_sdr(frame, context=f"frame {idx}")
-
-        if int(str(frame.get("interlaced_frame", 0))) != 0:
-            raise InspectionError(f"Decoded frame {idx} is interlaced")
-        if int(str(frame.get("repeat_pict", 0))) != 0:
-            raise InspectionError(f"Decoded frame {idx} has repeat_pict != 0 (telecine/VFR)")
-
-        f_w = frame.get("width")
-        f_h = frame.get("height")
-        if f_w != width or f_h != height:
-            raise InspectionError(
-                f"Frame {idx} dimensions {f_w!r}x{f_h!r} conflict with stream {width}x{height}"
-            )
-        f_pix = str(frame.get("pix_fmt", "")).strip()
-        if f_pix and f_pix != pix_fmt:
-            raise InspectionError(
-                f"Frame {idx} pix_fmt {f_pix!r} conflicts with stream {pix_fmt!r}"
-            )
-        f_sar = _parse_ratio(frame.get("sample_aspect_ratio"), separator=":")
-        if f_sar is not None and f_sar != stream_sar:
-            raise InspectionError(f"Frame {idx} SAR {f_sar} conflicts with stream SAR {stream_sar}")
-
-        f_color = _extract_color(frame, bits_raw=bits_raw)
-        if frame_color_baseline is None:
-            frame_color_baseline = f_color
-        elif (
-            f_color.color_range != frame_color_baseline.color_range
-            or f_color.color_primaries != frame_color_baseline.color_primaries
-            or f_color.color_transfer != frame_color_baseline.color_transfer
-            or f_color.color_space != frame_color_baseline.color_space
-            or f_color.chroma_location != frame_color_baseline.chroma_location
-        ):
-            raise InspectionError(f"Color metadata changed mid-stream at frame {idx}")
-
-        pts_time = _parse_optional_time(
-            frame.get("pts_time")
-            if frame.get("pts_time") is not None
-            else frame.get("best_effort_timestamp_time")
-        )
-        if pts_time is None:
-            raise InspectionError(f"Decoded frame {idx} lacks presentation timestamp")
-        if pts_times and pts_time <= pts_times[-1]:
-            raise InspectionError(
-                f"Non-increasing presentation timestamp at frame {idx}: "
-                f"{pts_time} <= {pts_times[-1]}"
-            )
-        pts_times.append(pts_time)
-
-    # Check CFR against quantization tolerance (2 ticks, min 1ms tick)
     tolerance = 2 * max(time_base, Fraction(1, 1000))
-    t0 = pts_times[0]
-    for idx, t_k in enumerate(pts_times):
-        if check is not None and idx % 128 == 0:
-            check()
-        expected = t0 + Fraction(idx, 1) / frame_rate
-        if abs(t_k - expected) > tolerance:
-            raise InspectionError(
-                f"Variable frame rate detected at presentation frame {idx}: "
-                f"pts={float(t_k):.6f}s, expected {float(expected):.6f}s "
-                f"(rate={frame_rate}, tol={float(tolerance):.6f}s)"
-            )
+    ticks = array("q")
+    t0: Fraction | None = None
+    previous: Fraction | None = None
+    frame_color_baseline: ColorInterpretation | None = None
+    with closing(records):
+        for idx, frame in enumerate(records):
+            if check is not None and idx % 128 == 0:
+                check()
+            check_frame_count(idx + 1, max_frames, error=InspectionError)
+            _check_no_rotation(frame, context=f"frame {idx}")
+            _check_sdr(frame, context=f"frame {idx}")
 
+            if int(str(frame.get("interlaced_frame", 0))) != 0:
+                raise InspectionError(f"Decoded frame {idx} is interlaced")
+            if int(str(frame.get("repeat_pict", 0))) != 0:
+                raise InspectionError(f"Decoded frame {idx} has repeat_pict != 0 (telecine/VFR)")
+
+            f_w = frame.get("width")
+            f_h = frame.get("height")
+            if f_w != width or f_h != height:
+                raise InspectionError(
+                    f"Frame {idx} dimensions {f_w!r}x{f_h!r} conflict with stream {width}x{height}"
+                )
+            f_pix = str(frame.get("pix_fmt", "")).strip()
+            if f_pix and f_pix != pix_fmt:
+                raise InspectionError(
+                    f"Frame {idx} pix_fmt {f_pix!r} conflicts with stream {pix_fmt!r}"
+                )
+            f_sar = _parse_ratio(frame.get("sample_aspect_ratio"), separator=":")
+            if f_sar is not None and f_sar != stream_sar:
+                raise InspectionError(
+                    f"Frame {idx} SAR {f_sar} conflicts with stream SAR {stream_sar}"
+                )
+
+            f_color = _extract_color(frame, bits_raw=bits_raw)
+            if frame_color_baseline is None:
+                frame_color_baseline = f_color
+            elif (
+                f_color.color_range != frame_color_baseline.color_range
+                or f_color.color_primaries != frame_color_baseline.color_primaries
+                or f_color.color_transfer != frame_color_baseline.color_transfer
+                or f_color.color_space != frame_color_baseline.color_space
+                or f_color.chroma_location != frame_color_baseline.chroma_location
+            ):
+                raise InspectionError(f"Color metadata changed mid-stream at frame {idx}")
+
+            pts_time = _parse_optional_time(
+                frame.get("pts_time")
+                if frame.get("pts_time") is not None
+                else frame.get("best_effort_timestamp_time")
+            )
+            if pts_time is None:
+                raise InspectionError(f"Decoded frame {idx} lacks presentation timestamp")
+            if previous is not None and pts_time <= previous:
+                raise InspectionError(
+                    f"Non-increasing presentation timestamp at frame {idx}: "
+                    f"{pts_time} <= {previous}"
+                )
+            if t0 is None:
+                t0 = pts_time
+            expected = t0 + Fraction(idx, 1) / frame_rate
+            if abs(pts_time - expected) > tolerance:
+                raise InspectionError(
+                    f"Variable frame rate detected at presentation frame {idx}: "
+                    f"pts={float(pts_time):.6f}s, expected {float(expected):.6f}s "
+                    f"(rate={frame_rate}, tol={float(tolerance):.6f}s)"
+                )
+            micros = pts_time * 1_000_000
+            if micros.denominator != 1 or not -(2**63) <= micros < 2**63:
+                raise InspectionError(
+                    f"Frame {idx} presentation timestamp is outside microsecond range"
+                )
+            ticks.append(micros.numerator)
+            previous = pts_time
+
+    if t0 is None:
+        raise InspectionError(f"Video stream {stream_index} decoded 0 frames")
     assert frame_color_baseline is not None
     merged_color = ColorInterpretation(
         color_range=_merge_strict_tag(
@@ -620,7 +710,7 @@ def inspect_mkv_source(
             stored_width=width,
             stored_height=height,
             sar=stream_sar,
-            frame_count=len(pts_times),
+            frame_count=len(ticks),
             grid=grid,
         ),
         pix_fmt=pix_fmt,
@@ -628,7 +718,7 @@ def inspect_mkv_source(
         time_base=time_base,
         video_start_time=t0,
         format_start_time=format_start,
-        frame_pts_times=tuple(pts_times),
+        frame_pts_times=_PresentationTimes(ticks),
         color=merged_color,
         streams=inventory,
         chapters=_parse_chapters(container_info.get("chapters")),

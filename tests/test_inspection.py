@@ -19,6 +19,7 @@ from facescope import (
     preflight_inspection_capabilities,
     probe_media,
 )
+from facescope.inspection import _probe_records  # pyright: ignore[reportPrivateUsage]
 
 
 def _run_ffmpeg(*args: str) -> None:
@@ -380,6 +381,23 @@ def test_probe_capture_rejects_inventory_over_budget(
         inspect_mkv_source(source)
 
 
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (b'{\n    "frames": [\n        {\n            ' + b"x" * (1024 * 1024), "exceeds"),
+        (b'{\n    "frames": [\n        {\n        }\n', "Truncated"),
+    ],
+)
+def test_probe_stream_rejects_bad_records(tmp_path: Path, payload: bytes, message: str) -> None:
+    from sys import executable
+
+    fake = tmp_path / "fake_probe.py"
+    fake.write_text(f"#!{executable}\nimport sys\nsys.stdout.buffer.write({payload!r})\n")
+    fake.chmod(0o700)
+    with pytest.raises(InspectionError, match=message):
+        list(_probe_records(str(fake), [], section="frames"))
+
+
 def test_oversized_source_rejected_without_decoding(tmp_path: Path) -> None:
     source = tmp_path / "oversized.mkv"
     _run_ffmpeg(
@@ -507,9 +525,15 @@ def test_ambiguous_missing_sar_and_conflicting_metadata_rejected(tmp_path: Path)
         ],
         "chapters": [],
     }
-    with patch(
-        "facescope.inspection._run_ffprobe",
-        side_effect=[conflict_container, pix_fmt_table, frames_payload],
+    with (
+        patch(
+            "facescope.inspection._run_ffprobe",
+            side_effect=[conflict_container, pix_fmt_table],
+        ),
+        patch(
+            "facescope.inspection._probe_records",
+            return_value=(frame for frame in frames_payload["frames"]),
+        ),
     ):
         with pytest.raises(InspectionError, match="conflicts with stream SAR"):
             inspect_mkv_source(valid_mkv)

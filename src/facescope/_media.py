@@ -121,6 +121,21 @@ class MediaPipe:
             data.extend(chunk)
         return bytes(data)
 
+    def lines(self, max_bytes: int) -> Generator[bytes]:
+        """Yield LF-delimited records without buffering more than one bounded line."""
+        pending = bytearray()
+        while chunk := self.read(8192):
+            parts = chunk.split(b"\n")
+            for i, part in enumerate(parts):
+                pending.extend(part)
+                if len(pending) > max_bytes:
+                    raise ValueError(f"line exceeds {max_bytes} bytes")
+                if i < len(parts) - 1:
+                    yield bytes(pending)
+                    pending.clear()
+        if pending:
+            yield bytes(pending)
+
     def write(self, data: bytes) -> None:
         """Send the entire frame, even when the pipe accepts only a partial write."""
         pending = memoryview(data)

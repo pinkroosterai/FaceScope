@@ -93,3 +93,32 @@ pinned weights. A pass requires the expected 16:9 square-pixel geometry, an
 upper-face crop rather than the center crop, and unchanged audio payload and
 packet timing. Record the output separately from the library smoke. Do not
 count a skipped or network-enabled run as an offline pass.
+
+## Opt-in long-video benchmark
+
+Run this on Linux from the source checkout, only with approval for full-length
+processing. First smoke the same path on a short excerpt. Use the pinned YuNet
+weights and a new output under `work/`. For release acceptance, run both a
+250,000-frame input at 24 fps (~2h54m) and a separate >3h input (e.g. 264,000
+frames at 24 fps, 3h03m20s). Record the input hash, raster/SAR, codec and copied
+streams, cadence and scene/face density; include at least one realistic
+cut/face workload and note if it does not exercise moving crops. Use the same
+source, policy and software when comparing versions.
+
+```bash
+uv run python tests/benchmark_long_video.py SOURCE.mkv \
+  models/face_detection_yunet_2023mar.onnx work/new-output.mkv auto FRAME_COUNT
+```
+
+The runner rejects mismatched frame counts, holds the plan through verified
+replay, and reports elapsed time, memory, retained evidence/motion entries and
+temporary spill/schedule sizes as JSON. Record the host, CPU, commit, and
+whether the source is synthetic. The memory gate is <500,000,000 bytes for the
+peak **sampled concurrent sum** of worker and descendant RSS, including
+FFmpeg/FFprobe. Component peaks are reported separately and need not coincide.
+Samples use Linux `/proc` at about 20 ms intervals, sum shared pages in each
+process's RSS, and can miss brief peaks or short-lived/buffered file writes.
+Spill/schedule sizes exclude encoded output and represent observed temporary
+storage, not a byte-accurate disk audit. Use local disk with adequate space.
+A short smoke or low-complexity run is not evidence that every three-hour
+input fits in memory. Report budget misses as failures even if replay verifies.

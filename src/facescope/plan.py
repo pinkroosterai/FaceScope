@@ -74,6 +74,7 @@ class CropReason(StrEnum):
     INSUFFICIENT_GAIN = "insufficient_gain"
     SOLVER_FAILED = "solver_failed"
     INVALID_CANDIDATE = "invalid_candidate"
+    ANALYSIS_WINDOW_EXCEEDED = "analysis_window_exceeded"
 
 
 @dataclass(frozen=True, slots=True)

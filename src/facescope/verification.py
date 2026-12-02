@@ -10,6 +10,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from fractions import Fraction
+from itertools import zip_longest
 from pathlib import Path
 from typing import cast
 
@@ -27,6 +28,7 @@ from facescope.inspection import (
     _parse_optional_time,  # pyright: ignore[reportPrivateUsage]
     _parse_ratio,  # pyright: ignore[reportPrivateUsage]
     _parse_stream_inventory,  # pyright: ignore[reportPrivateUsage]
+    _probe_records,  # pyright: ignore[reportPrivateUsage]
     _run_ffprobe,  # pyright: ignore[reportPrivateUsage]
 )
 from facescope.plan import CropPlan
@@ -81,8 +83,8 @@ def _stream_hashes(
 
 def _packet_inventory(
     ffprobe_bin: str, media_path: Path, stream_index: int, *, check: Callable[[], None] | None
-) -> list[tuple[Fraction | None, str]]:
-    data = _run_ffprobe(
+) -> Generator[tuple[Fraction | None, str]]:
+    records = _probe_records(
         ffprobe_bin,
         [
             "-select_streams",
@@ -91,22 +93,13 @@ def _packet_inventory(
             "packet=pts_time,size",
             str(media_path),
         ],
+        section="packets",
         error=VerificationError,
         check=check,
     )
-    packets = data.get("packets")
-    if not isinstance(packets, list):
-        return []
-    result: list[tuple[Fraction | None, str]] = []
-    for idx, raw_pkt in enumerate(cast(list[object], packets)):
-        if check is not None and idx % 128 == 0:
-            check()
-        if not isinstance(raw_pkt, Mapping):
-            continue
-        pkt = cast(Mapping[str, object], raw_pkt)
-        pts = _parse_optional_time(pkt.get("pts_time"))
-        result.append((pts, str(pkt.get("size", ""))))
-    return result
+    with closing(records):
+        for pkt in records:
+            yield _parse_optional_time(pkt.get("pts_time")), str(pkt.get("size", ""))
 
 
 def _attachment_hashes(
@@ -347,30 +340,27 @@ def verify_rendered_output(
     )
 
     # 3. Decoded presentation timestamps match source offsets and cadence
-    frame_data = _run_ffprobe(
+    frame_records = _probe_records(
         ffprobe_bin,
         ["-select_streams", str(out_video_index), "-show_entries", "frame=pts_time", str(out)],
+        section="frames",
         error=VerificationError,
         check=check,
     )
-    raw_frames = frame_data.get("frames")
-    out_pts: list[Fraction] = []
-    if isinstance(raw_frames, list):
-        for idx, raw_f in enumerate(cast(list[object], raw_frames)):
-            if check is not None and idx % 128 == 0:
-                check()
-            if isinstance(raw_f, Mapping):
-                pts = _parse_optional_time(cast(Mapping[str, object], raw_f).get("pts_time"))
-                if pts is not None:
-                    out_pts.append(pts)
-    pts_ok = len(out_pts) == len(inspected.frame_pts_times) and all(
-        abs(a - b) <= tolerance for a, b in zip(inspected.frame_pts_times, out_pts, strict=True)
-    )
+    expected_pts = inspected.frame_pts_times
+    pts_ok = True
+    out_count = 0
+    with closing(frame_records):
+        for idx, frame in enumerate(frame_records):
+            out_count += 1
+            pts = _parse_optional_time(frame.get("pts_time"))
+            if pts is None or idx >= len(expected_pts) or abs(expected_pts[idx] - pts) > tolerance:
+                pts_ok = False
     checks.append(
         VerificationCheck(
             name="frame_timing",
-            passed=pts_ok,
-            detail=f"{len(out_pts)}/{len(inspected.frame_pts_times)} frame PTS within {tolerance}s",
+            passed=pts_ok and out_count == len(expected_pts),
+            detail=f"{out_count}/{len(expected_pts)} frame PTS within {tolerance}s",
         )
     )
 
@@ -404,10 +394,23 @@ def verify_rendered_output(
             out_pkts = _packet_inventory(
                 ffprobe_bin, out, out_streams[pos].stream_index, check=check
             )
-            if len(src_pkts) != len(out_pkts) or any(
-                a[1] != b[1] or a[0] is None or b[0] is None or abs(a[0] - b[0]) > tolerance
-                for a, b in zip(src_pkts, out_pkts, strict=True)
-            ):
+            matched = True
+            with closing(src_pkts), closing(out_pkts):
+                for a, b in zip_longest(src_pkts, out_pkts):
+                    if a is None or b is None:
+                        matched = False
+                        continue
+                    src_pts, src_size = a
+                    out_pts, out_size = b
+                    if (
+                        not src_size
+                        or src_size != out_size
+                        or src_pts is None
+                        or out_pts is None
+                        or abs(src_pts - out_pts) > tolerance
+                    ):
+                        matched = False
+            if not matched:
                 pkt_bad.append(pos)
         checks.append(
             VerificationCheck(
@@ -444,7 +447,7 @@ def verify_rendered_output(
     checks.append(_compare_chapters(inspected.chapters, out_chapters, tolerance=tolerance))
 
     # 7. Independent pixel/marker comparison on every decoded frame
-    if geom_ok and len(out_pts) == inspected.source_geometry.frame_count:
+    if geom_ok and out_count == inspected.source_geometry.frame_count:
         src_frames = _decode_gray_frames(
             ffmpeg_bin,
             inspected.path,
@@ -482,7 +485,7 @@ def verify_rendered_output(
                     worst_err = err
                     worst_frame = idx
                 if control is not None:
-                    control.report(ProgressEvent(ProgressStage.VERIFYING, idx + 1, len(out_pts)))
+                    control.report(ProgressEvent(ProgressStage.VERIFYING, idx + 1, out_count))
         checks.append(
             VerificationCheck(
                 name="picture_markers",

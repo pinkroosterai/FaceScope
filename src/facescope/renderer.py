@@ -6,11 +6,11 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from facescope._limits import check_frame_count, check_media_raster
+from facescope._limits import check_frame_count, check_frame_limit, check_media_raster
 from facescope._media import run_media
 from facescope.errors import RenderError, SourceMismatchError, VerificationError
 from facescope.geometry import output_pixel_format
@@ -74,8 +74,7 @@ def preflight_replay_capabilities(*, check: Callable[[], None] | None = None) ->
 
 def _sendcmd_script(
     plan: CropPlan, inspected: InspectedSource, *, check: Callable[[], None] | None = None
-) -> str:
-    lines: list[str] = []
+) -> Iterator[str]:
     pts_times = inspected.frame_pts_times
     previous: int | None = None
     for shot in plan.shots:
@@ -88,9 +87,8 @@ def _sendcmd_script(
             if previous is not None and top != previous:
                 # Place the command strictly between adjacent MKV presentation times.
                 midpoint_us = round((pts_times[frame - 1] + pts_times[frame]) * 500_000)
-                lines.append(f"{midpoint_us}us crop y {top};\n")
+                yield f"{midpoint_us}us crop y {top};\n"
             previous = top
-    return "".join(lines)
 
 
 def replay_crop_plan(
@@ -101,6 +99,7 @@ def replay_crop_plan(
     encoding: EncodingConfig | None = None,
     verify: bool = True,
     luma_tolerance: float = 4.0,
+    max_frames: int | None = None,
     progress: Callable[[ProgressEvent], None] | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> ReplayResult:
@@ -127,10 +126,11 @@ def replay_crop_plan(
         label="Source raster",
         error=RenderError,
     )
-    check_frame_count(plan.source_geometry.frame_count, error=RenderError)
+    check_frame_limit(max_frames, error=RenderError)
+    check_frame_count(plan.source_geometry.frame_count, max_frames, error=RenderError)
     ffmpeg_bin, _ = preflight_replay_capabilities(check=check)
     validate_plan_for_source(plan, src_path, check=check)
-    inspected = inspect_mkv_source(src_path, check=check)
+    inspected = inspect_mkv_source(src_path, max_frames=max_frames, check=check)
     if inspected.stream_identity != plan.stream:
         raise SourceMismatchError(
             f"Stream mismatch: plan binds {plan.stream}, source has {inspected.stream_identity}"
@@ -161,13 +161,13 @@ def replay_crop_plan(
         control.report(ProgressEvent(ProgressStage.ENCODING))
         started = time.perf_counter()
         with tempfile.TemporaryDirectory() as cmd_dir:
-            commands = _sendcmd_script(plan, inspected, check=check)
-            if commands:
-                (Path(cmd_dir) / "commands.txt").write_text(commands, encoding="utf-8")
+            with (Path(cmd_dir) / "commands.txt").open("w", encoding="utf-8") as schedule:
+                schedule.writelines(_sendcmd_script(plan, inspected, check=check))
+                has_commands = schedule.tell() > 0
 
             tb = inspected.time_base
             vf_parts = [f"settb={tb.numerator}/{tb.denominator}"]
-            if commands:
+            if has_commands:
                 vf_parts.append("sendcmd=f=commands.txt")
             y0 = int(plan.crop_at_frame(0).top)
             crop_h = int(plan.shots[0].crop.height)

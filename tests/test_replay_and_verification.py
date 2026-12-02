@@ -518,12 +518,12 @@ def test_dynamic_replay_matches_independent_row_and_time_markers(
 
         def late_schedule(
             _plan: CropPlan, facts: InspectedSource, *, check: Callable[[], None] | None = None
-        ) -> str:
-            schedule = original_schedule(plan, facts, check=check)
+        ) -> tuple[str, ...]:
+            schedule = "".join(original_schedule(plan, facts, check=check))
             cut = round((facts.frame_pts_times[5] + facts.frame_pts_times[6]) * 500_000)
             late_cut = round((facts.frame_pts_times[6] + facts.frame_pts_times[7]) * 500_000)
             assert f"{cut}us crop y {hold};" in schedule
-            return schedule.replace(f"{cut}us crop y {hold};", f"{late_cut}us crop y {hold};")
+            return (schedule.replace(f"{cut}us crop y {hold};", f"{late_cut}us crop y {hold};"),)
 
         monkeypatch.setattr(renderer, "_sendcmd_script", late_schedule)
         with pytest.raises(VerificationError, match="picture_markers"):
@@ -586,12 +586,10 @@ def test_replay_preserves_existing_destination_on_mismatch_corruption_and_interr
     big_raster = replace(planned.plan.target, dar=huge_dar, output_width=4000, output_height=2)
     with pytest.raises(renderer.RenderError, match="Output raster 4000x2 exceeds media limits"):
         replay_crop_plan(replace(planned.plan, target=big_raster), source, dest)
-    with monkeypatch.context() as patch:
-        patch.setattr("facescope._limits.MAX_VIDEO_FRAMES", 4)
-        with pytest.raises(InspectionError, match="Video frame inventory 6 exceeds limit 4"):
-            plan_video(source)
-        with pytest.raises(renderer.RenderError, match="Video frame inventory 6 exceeds limit 4"):
-            replay_crop_plan(planned.plan, source, dest)
+    with pytest.raises(InspectionError, match="Video frame inventory 5 exceeds limit 4"):
+        plan_video(source, max_frames=4)
+    with pytest.raises(renderer.RenderError, match="Video frame inventory 6 exceeds limit 4"):
+        replay_crop_plan(planned.plan, source, dest, max_frames=4)
     assert dest.read_bytes() == sentinel_bytes
     assert list(dest_dir.iterdir()) == [dest]
 

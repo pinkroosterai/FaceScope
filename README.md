@@ -102,9 +102,9 @@ destination after successful verification.
   cadence, and HDR are not supported. The target must not be narrower than the
   source's display aspect ratio.
 - **Limits:** 1,920 pixels per side and 2,073,600 pixels per frame for source,
-  analysis, and output; 180,000 decoded video frames; 96 MiB per FFprobe metadata
-  response. Decoded pixels are streamed; timing and face evidence can still grow
-  with video length.
+  analysis, and output. There is no default frame-count cap; Python callers can
+  set `max_frames`. Decoded pixels are streamed, but timing, retained plan data,
+  and temporary disk use can grow with video length. See [long inputs](docs/USAGE.md#long-inputs).
 - **Framing:** missed detections and cuts can affect the result. FaceScope does
   not identify people or infer who is speaking, and not every group fits into a
   widescreen crop. Review the output before using it.

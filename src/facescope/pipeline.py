@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import cast
@@ -15,13 +16,14 @@ from facescope.analysis import (
     CutDetector,
     FaceDetector,
     TrackingConfig,
-    analyze_video,
+    _iter_analyzed_shots,  # pyright: ignore[reportPrivateUsage]
 )
 from facescope.errors import InvalidCandidateError, PlanValidationError, SolverError
 from facescope.geometry import output_pixel_format, select_output_raster
 from facescope.inspection import InspectedSource, inspect_mkv_source
 from facescope.motion import DEFAULT_MOTION_PROFILE, MotionProfile
 from facescope.plan import (
+    PLAN_SCHEMA_VERSION,
     CropPlan,
     CropReason,
     GridSpec,
@@ -36,7 +38,7 @@ from facescope.planner import (
     FaceObservation,
     ImportanceWeights,
     can_consider_motion,
-    plan_static_shots,
+    plan_static_shot,
     refine_fixed_shot,
     select_applied_shot,
     select_refined_motion,
@@ -45,6 +47,7 @@ from facescope.progress import ExecutionControl, ProgressEvent, ProgressStage
 from facescope.solver import solve_refined_candidate, solve_shot_candidate
 
 REFINEMENT_PROFILE_ID = "moving-composition-trial-v1"
+_SHOT_ANALYSIS_WINDOW = 3600
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +72,9 @@ def _apply_motion(
     for shot in static.shots:
         if check is not None:
             check()
+        if shot.end_frame_exclusive - shot.start_frame > _SHOT_ANALYSIS_WINDOW:
+            shots.append(replace(shot, reason=CropReason.ANALYSIS_WINDOW_EXCEEDED))
+            continue
         if not can_consider_motion(shot):
             shots.append(shot)
             continue
@@ -93,36 +99,24 @@ def _apply_motion(
             )
             applied = replace(shot, reason=reason)
         shots.append(applied)
-    plan = replace(
+    return replace(
         static, shots=tuple(shots), policy=PlanningPolicy.AUTO, profile_id=profile.profile_id
     )
-    validate_crop_plan(plan)
-    return plan
 
 
-def _attach_eyes(
-    baseline: CropPlan, observations: Sequence[FaceObservation], *, fixed: bool
-) -> CropPlan:
+def _attach_eyes(shot: ShotPlan, observations: Sequence[FaceObservation]) -> ShotPlan:
     eye_heights = {
         (obs.frame_index, obs.track_id): (obs.eyes[0][1] + obs.eyes[1][1]) / 2
         for obs in observations
         if obs.eyes is not None
     }
-    shots = tuple(
-        replace(
-            shot,
-            protected_regions=tuple(
-                replace(
-                    region, eye_midpoint_y=eye_heights.get((region.frame_index, region.track_id))
-                )
-                for region in shot.protected_regions
-            ),
-        )
-        if fixed or shot.strategy == ShotStrategy.DYNAMIC
-        else shot
-        for shot in baseline.shots
+    return replace(
+        shot,
+        protected_regions=tuple(
+            replace(region, eye_midpoint_y=eye_heights.get((region.frame_index, region.track_id)))
+            for region in shot.protected_regions
+        ),
     )
-    return replace(baseline, shots=shots)
 
 
 def _apply_refinement(
@@ -194,6 +188,7 @@ def plan_video(
     strict: bool = False,
     composition: bool = False,
     refine_motion: bool = False,
+    max_frames: int | None = None,
     progress: Callable[[ProgressEvent], None] | None = None,
     cancel: Callable[[], bool] | None = None,
 ) -> PlanningResult:
@@ -220,15 +215,17 @@ def plan_video(
     control = ExecutionControl(progress, cancel)
     control.report(ProgressEvent(ProgressStage.PROBING))
     check = None if cancel is None else control.check
-    inspected = inspect_mkv_source(source_path, check=check)
+    inspected = inspect_mkv_source(source_path, max_frames=max_frames, check=check)
     target = select_output_raster(inspected.source_geometry, target_dar, resolved_grid)
     check_media_raster(
         target.output_width, target.output_height, label="Output raster", error=PlanValidationError
     )
 
     control.report(ProgressEvent(ProgressStage.PLANNING, 0, inspected.source_geometry.frame_count))
-    started = time.perf_counter()
-    shot_ranges, observations = analyze_video(
+    shots: list[ShotPlan] = []
+    analysis_seconds = 0.0
+    planning_seconds = 0.0
+    analyzed = _iter_analyzed_shots(
         inspected,
         face_detector=face_detector,
         model_path=model_path,
@@ -237,30 +234,64 @@ def plan_video(
         tracking_config=tracking_config,
         expected_model_sha256=expected_model_sha256,
         control=control if progress is not None or cancel is not None else None,
+        analysis_window=_SHOT_ANALYSIS_WINDOW,
     )
-    analysis_seconds = time.perf_counter() - started
+    with closing(analyzed):
+        while True:
+            started = time.perf_counter()
+            result = next(analyzed, None)
+            analysis_seconds += time.perf_counter() - started
+            if result is None:
+                break
+            started = time.perf_counter()
+            start, end, observations = result
+            shot = plan_static_shot(
+                start_frame=start,
+                end_frame_exclusive=end,
+                source_geometry=inspected.source_geometry,
+                target=target,
+                observations=observations,
+                weights=importance_weights,
+            )
+            if composition or (refine_motion and can_consider_motion(shot)):
+                shot = _attach_eyes(shot, observations)
+            shots.append(shot)
+            planning_seconds += time.perf_counter() - started
 
     started = time.perf_counter()
-    plan = plan_static_shots(
+    plan = CropPlan(
+        schema_version=PLAN_SCHEMA_VERSION,
         source=inspected.source_identity,
         stream=inspected.stream_identity,
         source_geometry=inspected.source_geometry,
-        target_dar=target_dar,
-        output_grid=resolved_grid,
-        shot_ranges=shot_ranges,
-        observations=observations,
-        weights=importance_weights,
-        check=check,
+        target=target,
+        shots=tuple(shots),
     )
     if motion_profile is not None:
         plan = _apply_motion(plan, inspected, motion_profile, strict=strict, check=check)
-    if composition or refine_motion:
-        plan = _attach_eyes(plan, observations, fixed=composition)
     if composition:
         plan = replace(
             plan,
             shots=tuple(refine_fixed_shot(shot, plan.source_geometry) for shot in plan.shots),
             composition_profile_id=COMPOSITION_PROFILE_ID,
+        )
+    elif refine_motion:
+        plan = replace(
+            plan,
+            shots=tuple(
+                shot
+                if shot.strategy == ShotStrategy.DYNAMIC
+                else replace(
+                    shot,
+                    protected_regions=tuple(
+                        replace(region, eye_midpoint_y=None)
+                        if region.eye_midpoint_y is not None
+                        else region
+                        for region in shot.protected_regions
+                    ),
+                )
+                for shot in plan.shots
+            ),
         )
     if refine_motion and motion_profile is not None:
         plan = _apply_refinement(plan, inspected, motion_profile, strict=strict, check=check)
@@ -271,5 +302,5 @@ def plan_video(
         plan=plan,
         inspected=inspected,
         analysis_seconds=analysis_seconds,
-        planning_seconds=time.perf_counter() - started,
+        planning_seconds=planning_seconds + time.perf_counter() - started,
     )

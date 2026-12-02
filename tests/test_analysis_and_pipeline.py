@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Iterable, Sequence
+import tempfile
+from collections.abc import Callable, Generator, Iterable, Sequence
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
-from typing import cast
+from typing import BinaryIO, cast
 
 import cv2
 import numpy as np
 import pytest
 from numpy.typing import NDArray
 
+import facescope.analysis as analysis
 import facescope.pipeline as pipeline
 from facescope import (
     AdaptiveCutDetector,
     AnalysisError,
+    CancelledError,
     CompositionReason,
     CropPlan,
     CropReason,
@@ -45,6 +48,20 @@ from facescope import (
     plan_video,
     prepare_canvas,
 )
+
+
+def _mock_shot_analysis(
+    monkeypatch: pytest.MonkeyPatch,
+    analyze: Callable[..., tuple[tuple[tuple[int, int], ...], list[FaceObservation]]],
+) -> None:
+    def shots(*args: object, **kwargs: object) -> Generator[tuple[int, int, list[FaceObservation]]]:
+        ranges, observations = analyze(*args, **kwargs)
+        if any(not 0 <= obs.frame_index < ranges[-1][1] for obs in observations):
+            raise PlanValidationError("Observation is outside the frame inventory")
+        for start, end in ranges:
+            yield start, end, [obs for obs in observations if start <= obs.frame_index < end]
+
+    monkeypatch.setattr(pipeline, "_iter_analyzed_shots", shots)
 
 
 def _run_ffmpeg(*args: str) -> None:
@@ -154,7 +171,7 @@ def test_automatic_solver_stand_up_and_stationary_control(
         assert inspected.path == path
         return ((0, 30), (30, 35)), observations
 
-    monkeypatch.setattr(pipeline, "analyze_video", analyze)
+    _mock_shot_analysis(monkeypatch, analyze)
     static = plan_video(path).plan
     first = plan_video(path, policy=PlanningPolicy.AUTO, motion_profile=_TRIAL_PROFILE, strict=True)
     second = plan_video(
@@ -198,7 +215,7 @@ def test_composition_runs_after_policy_selection(
             for obs in observations
         ]
 
-    monkeypatch.setattr(pipeline, "analyze_video", analyze)
+    _mock_shot_analysis(monkeypatch, analyze)
     profile = _TRIAL_PROFILE if policy == PlanningPolicy.AUTO else None
     baseline = plan_video(path, policy=policy, motion_profile=profile).plan
     assert (
@@ -242,7 +259,7 @@ def test_refinement_changes_only_moving_rows(
             for obs in observations
         ]
 
-    monkeypatch.setattr(pipeline, "analyze_video", analyze)
+    _mock_shot_analysis(monkeypatch, analyze)
 
     def plan(*, refine: bool = True, strict: bool = True) -> CropPlan:
         return plan_video(
@@ -303,7 +320,7 @@ def test_refinement_changes_only_moving_rows(
     ) -> tuple[tuple[tuple[int, int], ...], list[FaceObservation]]:
         return ((0, 30), (30, 35)), observations
 
-    monkeypatch.setattr(pipeline, "analyze_video", analyze_without_eyes)
+    _mock_shot_analysis(monkeypatch, analyze_without_eyes)
     assert plan().shots[0].refinement_reason == RefinementReason.NO_USABLE_EYES
 
 
@@ -318,7 +335,7 @@ def test_auto_fallbacks_and_invalid_inputs(
     ) -> tuple[tuple[tuple[int, int], ...], list[FaceObservation]]:
         return ((0, 30), (30, 35)), observations
 
-    monkeypatch.setattr(pipeline, "analyze_video", analyze)
+    _mock_shot_analysis(monkeypatch, analyze)
     candidate: tuple[int, ...] | None = None
 
     def solve(*_args: object) -> tuple[int, ...]:
@@ -376,6 +393,75 @@ def test_auto_fallbacks_and_invalid_inputs(
     for strict in (False, True):
         with pytest.raises(PlanValidationError):
             automatic(strict=strict)
+
+
+def test_long_shot_keeps_late_evidence_and_real_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "long-shot.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "color=white:size=64x64:rate=24",
+        "-frames:v",
+        "12",
+        "-vf",
+        "setsar=1",
+        "-c:v",
+        "ffv1",
+        str(source),
+    )
+
+    class LateCut:
+        def detect_cuts(
+            self, frames_bgr: Iterable[NDArray[np.uint8]], *, frame_rate: Fraction, frame_count: int
+        ) -> tuple[tuple[int, int], ...]:
+            assert frame_count == 12
+            assert next(iter(frames_bgr)).shape == (64, 64, 3)
+            return ((0, 10), (10, 12))
+
+    monkeypatch.setattr(pipeline, "_SHOT_ANALYSIS_WINDOW", 4)
+    result = plan_video(
+        source,
+        face_detector=_MarkerFaceDetector((64, 64), drop_frames=set(range(8))),
+        cut_detector=LateCut(),
+        policy=PlanningPolicy.AUTO,
+        strict=True,
+    )
+    first, second = result.plan.shots
+    assert [(s.start_frame, s.end_frame_exclusive) for s in result.plan.shots] == [
+        (0, 10),
+        (10, 12),
+    ]
+    assert first.reason == CropReason.ANALYSIS_WINDOW_EXCEEDED
+    assert first.applied_tops == ()
+    assert {region.frame_index for region in first.protected_regions} == {8}
+    assert [region.frame_index for region in second.protected_regions] == [10, 11]
+
+
+def test_cancellation_closes_detection_spill(
+    stand_up: tuple[Path, list[FaceObservation]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = tempfile.TemporaryFile
+    files: list[BinaryIO] = []
+
+    def temporary_file() -> BinaryIO:
+        file = real()
+        files.append(file)
+        return file
+
+    def cancelled() -> bool:
+        return any(not file.closed and file.tell() > 0 for file in files)
+
+    monkeypatch.setattr(analysis.tempfile, "TemporaryFile", temporary_file)
+    with pytest.raises(CancelledError):
+        plan_video(
+            stand_up[0],
+            face_detector=_EmptyDetector((64, 64)),
+            cancel=cancelled,
+        )
+    assert files and all(file.closed for file in files)
 
 
 def test_analysis_coordinate_inversion_handles_anamorphic_resize_and_letterbox() -> None:

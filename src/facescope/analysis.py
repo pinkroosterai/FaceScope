@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import pickle
 import shutil
+import tempfile
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -438,6 +440,77 @@ def _box_iou(
     return inter / union if union > 0 else Fraction(0, 1)
 
 
+def _associate_tracks(
+    frames: Iterable[tuple[int, Sequence[_DisplayDetection]]],
+    cfg: TrackingConfig,
+    check: Callable[[], None] | None,
+) -> list[FaceObservation]:
+    observations: list[FaceObservation] = []
+    next_track_id = 0
+    open_tracks: dict[int, tuple[int, tuple[Fraction, Fraction, Fraction, Fraction]]] = {}
+    for frame_idx, frame_detections in frames:
+        if check is not None and frame_idx % 128 == 0:
+            check()
+        open_tracks = {
+            tid: state
+            for tid, state in open_tracks.items()
+            if frame_idx - state[0] <= cfg.max_gap + 1
+        }
+        dets = [det for det in frame_detections if det[4] >= cfg.min_confidence]
+        if not dets:
+            continue
+
+        pairs: list[tuple[Fraction, int, int]] = []
+        for tid, (_, last_box) in open_tracks.items():
+            for d_idx, det in enumerate(dets):
+                iou = _box_iou(last_box, det[:4])
+                if iou >= cfg.min_iou:
+                    pairs.append((iou, tid, d_idx))
+        pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
+
+        matched_tracks: set[int] = set()
+        matched_dets: set[int] = set()
+        for _, tid, d_idx in pairs:
+            if tid in matched_tracks or d_idx in matched_dets:
+                continue
+            matched_tracks.add(tid)
+            matched_dets.add(d_idx)
+            det = dets[d_idx]
+            open_tracks[tid] = (frame_idx, det[:4])
+            observations.append(
+                FaceObservation(
+                    frame_index=frame_idx,
+                    track_id=tid,
+                    left=det[0],
+                    top=det[1],
+                    right=det[2],
+                    bottom=det[3],
+                    confidence=det[4],
+                    eyes=det[5] if len(det) == 6 else None,
+                )
+            )
+
+        for d_idx, det in enumerate(dets):
+            if d_idx in matched_dets:
+                continue
+            tid = next_track_id
+            next_track_id += 1
+            open_tracks[tid] = (frame_idx, det[:4])
+            observations.append(
+                FaceObservation(
+                    frame_index=frame_idx,
+                    track_id=tid,
+                    left=det[0],
+                    top=det[1],
+                    right=det[2],
+                    bottom=det[3],
+                    confidence=det[4],
+                    eyes=det[5] if len(det) == 6 else None,
+                )
+            )
+    return observations
+
+
 def associate_shot_tracks(
     shot_ranges: Sequence[tuple[int, int]],
     frame_detections: Sequence[Sequence[_DisplayDetection]],
@@ -448,73 +521,9 @@ def associate_shot_tracks(
     """Associate per-frame display detections into strictly shot-local tracks."""
     cfg = TrackingConfig() if config is None else config
     observations: list[FaceObservation] = []
-
-    for start_frame, end_frame_exclusive in shot_ranges:
-        next_track_id = 0
-        # Maps track_id -> (last_frame_index, last_box)
-        open_tracks: dict[int, tuple[int, tuple[Fraction, Fraction, Fraction, Fraction]]] = {}
-
-        for frame_idx in range(start_frame, end_frame_exclusive):
-            if check is not None and frame_idx % 128 == 0:
-                check()
-            open_tracks = {
-                tid: state
-                for tid, state in open_tracks.items()
-                if frame_idx - state[0] <= cfg.max_gap + 1
-            }
-            dets = [det for det in frame_detections[frame_idx] if det[4] >= cfg.min_confidence]
-            if not dets:
-                continue
-
-            pairs: list[tuple[Fraction, int, int]] = []
-            for tid, (_, last_box) in open_tracks.items():
-                for d_idx, det in enumerate(dets):
-                    iou = _box_iou(last_box, det[:4])
-                    if iou >= cfg.min_iou:
-                        pairs.append((iou, tid, d_idx))
-            pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
-
-            matched_tracks: set[int] = set()
-            matched_dets: set[int] = set()
-            for _, tid, d_idx in pairs:
-                if tid in matched_tracks or d_idx in matched_dets:
-                    continue
-                matched_tracks.add(tid)
-                matched_dets.add(d_idx)
-                det = dets[d_idx]
-                open_tracks[tid] = (frame_idx, det[:4])
-                observations.append(
-                    FaceObservation(
-                        frame_index=frame_idx,
-                        track_id=tid,
-                        left=det[0],
-                        top=det[1],
-                        right=det[2],
-                        bottom=det[3],
-                        confidence=det[4],
-                        eyes=det[5] if len(det) == 6 else None,
-                    )
-                )
-
-            for d_idx, det in enumerate(dets):
-                if d_idx in matched_dets:
-                    continue
-                tid = next_track_id
-                next_track_id += 1
-                open_tracks[tid] = (frame_idx, det[:4])
-                observations.append(
-                    FaceObservation(
-                        frame_index=frame_idx,
-                        track_id=tid,
-                        left=det[0],
-                        top=det[1],
-                        right=det[2],
-                        bottom=det[3],
-                        confidence=det[4],
-                        eyes=det[5] if len(det) == 6 else None,
-                    )
-                )
-
+    for start, end in shot_ranges:
+        frames = ((idx, frame_detections[idx]) for idx in range(start, end))
+        observations.extend(_associate_tracks(frames, cfg, check))
     return observations
 
 
@@ -563,7 +572,7 @@ def iter_decoded_bgr_frames(
             raise AnalysisError(f"Picture decode exceeds expected {expected_frames} frames")
 
 
-def analyze_video(
+def _iter_analyzed_shots(
     inspected: InspectedSource,
     *,
     face_detector: FaceDetector | None = None,
@@ -573,8 +582,9 @@ def analyze_video(
     tracking_config: TrackingConfig | None = None,
     expected_model_sha256: str | None = YUNET_MODEL_SHA256,
     control: ExecutionControl | None = None,
-) -> tuple[tuple[tuple[int, int], ...], list[FaceObservation]]:
-    """Run presentation-ordered cut detection, face detection, and shot-local tracking."""
+    analysis_window: int | None = None,
+) -> Generator[tuple[int, int, list[FaceObservation]]]:
+    """Spool detections during the cut pass, then associate one real shot at a time."""
     if face_detector is not None:
         effective_canvas = face_detector.input_size
         transform = make_analysis_transform(inspected.source_geometry, canvas_size=effective_canvas)
@@ -606,50 +616,107 @@ def analyze_video(
             error=AnalysisError,
         )
     c_detector: CutDetector = AdaptiveCutDetector() if cut_detector is None else cut_detector
-    frame_detections: list[list[_DisplayDetection]] = []
+    count = inspected.source_geometry.frame_count
+    check = None if control is None or control.cancel is None else control.check
+    cfg = TrackingConfig() if tracking_config is None else tracking_config
+    with tempfile.TemporaryFile() as spool:
 
-    def detect_and_yield(frames: Iterable[NDArray[np.uint8]]) -> Generator[NDArray[np.uint8]]:
-        for frame in frames:
-            canvas = prepare_canvas(frame, transform)
-            inverted: list[_DisplayDetection] = []
-            for raw in detector.detect(canvas):
-                box = invert_canvas_box(raw, transform)
-                if box is not None:
-                    eyes = _invert_canvas_eyes(raw.eyes, transform, box)
-                    inverted.append(box if eyes is None else (*box, eyes))
-            frame_detections.append(inverted)
-            if control is not None:
-                control.report(
-                    ProgressEvent(
-                        ProgressStage.PLANNING,
-                        len(frame_detections),
-                        inspected.source_geometry.frame_count,
-                    )
+        def detect_and_yield(frames: Iterable[NDArray[np.uint8]]) -> Generator[NDArray[np.uint8]]:
+            for idx, frame in enumerate(frames):
+                canvas = prepare_canvas(frame, transform)
+                inverted: list[_DisplayDetection] = []
+                for raw in detector.detect(canvas):
+                    box = invert_canvas_box(raw, transform)
+                    if box is not None:
+                        eyes = _invert_canvas_eyes(raw.eyes, transform, box)
+                        inverted.append(box if eyes is None else (*box, eyes))
+                # This unlinked file is created and populated here, never from external data.
+                data = pickle.dumps(inverted, protocol=pickle.HIGHEST_PROTOCOL)
+                try:
+                    if len(data) > 1024 * 1024 or spool.tell() + len(data) > 4 * 1024**3:
+                        raise AnalysisError("Detection spill limit exceeded")
+                    spool.write(data)
+                except OSError as exc:
+                    raise AnalysisError(f"Could not write detection spill: {exc}") from exc
+                if control is not None:
+                    control.report(ProgressEvent(ProgressStage.PLANNING, idx + 1, count))
+                yield canvas
+
+        with (
+            closing(iter_decoded_bgr_frames(inspected, check=check)) as decoded,
+            closing(detect_and_yield(decoded)) as canvases,
+        ):
+            shot_ranges = c_detector.detect_cuts(
+                canvases, frame_rate=inspected.frame_rate, frame_count=count
+            )
+            # Custom cutters may return before consuming any frames.
+            for _ in canvases:
+                pass
+
+        expected = 0
+        for start, end in shot_ranges:
+            if (
+                type(start) is not int
+                or type(end) is not int
+                or start != expected
+                or not start < end <= count
+            ):
+                raise AnalysisError(
+                    "Cut detector ranges must partition the decoded frame inventory"
                 )
-            yield canvas
+            expected = end
+        if expected != count:
+            raise AnalysisError("Cut detector ranges must partition the decoded frame inventory")
+        spool.seek(0)
 
-    with (
-        closing(
-            iter_decoded_bgr_frames(inspected, check=None if control is None else control.check)
-        ) as decoded,
-        closing(detect_and_yield(decoded)) as canvases,
-    ):
-        shot_ranges = c_detector.detect_cuts(
-            canvases,
-            frame_rate=inspected.frame_rate,
-            frame_count=inspected.source_geometry.frame_count,
-        )
-        # A custom cutter can return boundaries without reading to the end.
-        # Still detect every frame and exhaust the decoder's count/error check.
-        for _ in canvases:
-            pass
+        def shot_frames(start: int, end: int) -> Generator[tuple[int, list[_DisplayDetection]]]:
+            length = end - start
+            summarize = analysis_window is not None and length > analysis_window
+            bins = min(128, analysis_window or 128)
+            last_bin = -1
+            for index in range(start, end):
+                if check is not None and index % 128 == 0:
+                    check()
+                dets = cast(list[_DisplayDetection], pickle.load(spool))
+                if summarize:
+                    bucket = (index - start) * bins // length
+                    if bucket == last_bin or not any(det[4] >= cfg.min_confidence for det in dets):
+                        continue
+                    last_bin = bucket
+                yield index, dets
 
-    if control is not None:
-        control.check()
-    observations = associate_shot_tracks(
-        shot_ranges,
-        frame_detections,
-        config=tracking_config,
-        check=None if control is None or control.cancel is None else control.check,
+        for start, end in shot_ranges:
+            if check is not None:
+                check()
+            yield start, end, _associate_tracks(shot_frames(start, end), cfg, check)
+
+
+def analyze_video(
+    inspected: InspectedSource,
+    *,
+    face_detector: FaceDetector | None = None,
+    model_path: str | os.PathLike[str] | None = None,
+    cut_detector: CutDetector | None = None,
+    canvas_size: tuple[int, int] | None = None,
+    tracking_config: TrackingConfig | None = None,
+    expected_model_sha256: str | None = YUNET_MODEL_SHA256,
+    control: ExecutionControl | None = None,
+) -> tuple[tuple[tuple[int, int], ...], list[FaceObservation]]:
+    """Run presentation-ordered cut detection, face detection, and shot-local tracking."""
+    ranges: list[tuple[int, int]] = []
+    observations: list[FaceObservation] = []
+    shots = _iter_analyzed_shots(
+        inspected,
+        face_detector=face_detector,
+        model_path=model_path,
+        cut_detector=cut_detector,
+        canvas_size=canvas_size,
+        tracking_config=tracking_config,
+        expected_model_sha256=expected_model_sha256,
+        control=control,
     )
-    return shot_ranges, observations
+    with closing(shots):
+        for start, end, shot_observations in shots:
+            ranges.append((start, end))
+            observations.extend(shot_observations)
+    return tuple(ranges), observations
