@@ -26,14 +26,21 @@ def run_media(
 ) -> subprocess.CompletedProcess[bytes]:
     """Drain both capture pipes and identify launch errors and overdue commands."""
     try:
-        return subprocess.run(
+        with subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             cwd=cwd,
-            timeout=timeout,
-        )
+        ) as proc:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+                return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+            finally:
+                # On Ctrl-C, explicitly reap the child before unwinding caller cleanup.
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
     except subprocess.TimeoutExpired as exc:
         raise error(f"{stage} timed out after {timeout:g}s") from exc
     except OSError as exc:

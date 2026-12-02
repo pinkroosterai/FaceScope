@@ -12,6 +12,9 @@ dependencies = [
     "scenedetect-headless>=0.7.3",
 ]
 
+[project.scripts]
+facescope = "facescope.cli:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
