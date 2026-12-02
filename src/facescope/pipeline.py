@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import cast
+
+import numpy as np
+from numpy.typing import NDArray
 
 from facescope._limits import check_media_raster
 from facescope._normalization import normalized_media
@@ -18,9 +21,11 @@ from facescope.analysis import (
     FaceDetector,
     TrackingConfig,
     _iter_analyzed_shots,  # pyright: ignore[reportPrivateUsage]
+    analyze_frame_shots,
 )
 from facescope.errors import InvalidCandidateError, PlanValidationError, SolverError
 from facescope.geometry import output_pixel_format, select_output_raster
+from facescope.handoff import FrameCropPlan, PlanningClip
 from facescope.inspection import InspectedSource, detect_active_columns, inspect_standalone_source
 from facescope.motion import DEFAULT_MOTION_PROFILE, MotionProfile
 from facescope.plan import (
@@ -171,6 +176,66 @@ def _apply_refinement(
             )
         )
     return replace(baseline, shots=tuple(shots), refinement_profile_id=REFINEMENT_PROFILE_ID)
+
+
+def plan_frames(
+    frames: Iterable[NDArray[np.uint8]],
+    *,
+    clip: PlanningClip,
+    target_dar: Fraction = Fraction(16, 9),
+    model_path: str | os.PathLike[str] | None = None,
+    face_detector: FaceDetector | None = None,
+    cut_detector: CutDetector | None = None,
+    canvas_size: tuple[int, int] | None = None,
+    tracking_config: TrackingConfig | None = None,
+    importance_weights: ImportanceWeights | None = None,
+    expected_model_sha256: str | None = YUNET_MODEL_SHA256,
+    progress: Callable[[ProgressEvent], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> FrameCropPlan:
+    """Plan static per-shot crops from adapter-certified, presentation-ordered BGR arrays.
+
+    The caller owns the iterable and verifies progressive CFR, cleaned-clip facts and
+    identity. FaceScope checks array shapes, dtype and exact count, but cannot infer
+    timestamps, scan mode or chroma layout of the cleanup graph from BGR pixels.
+    """
+    control = ExecutionControl(progress, cancel)
+    control.check()
+    clip.validate()
+    geometry = clip.geometry
+    target = select_output_raster(geometry, target_dar, geometry.grid)
+    check_media_raster(
+        target.output_width, target.output_height, label="Output raster", error=PlanValidationError
+    )
+    control.report(ProgressEvent(ProgressStage.PLANNING, 0, clip.frame_count))
+    analyzed = analyze_frame_shots(
+        frames,
+        geometry=geometry,
+        frame_rate=clip.frame_rate,
+        face_detector=face_detector,
+        model_path=model_path,
+        cut_detector=cut_detector,
+        canvas_size=canvas_size,
+        tracking_config=tracking_config,
+        expected_model_sha256=expected_model_sha256,
+        control=control if progress is not None or cancel is not None else None,
+        analysis_window=_SHOT_ANALYSIS_WINDOW,
+    )
+    shots: list[ShotPlan] = []
+    with closing(analyzed):
+        for start, end, observations in analyzed:
+            shots.append(
+                plan_static_shot(
+                    start_frame=start,
+                    end_frame_exclusive=end,
+                    source_geometry=geometry,
+                    target=target,
+                    observations=observations,
+                    weights=importance_weights,
+                )
+            )
+    control.check()
+    return FrameCropPlan(clip, target, tuple(shots))
 
 
 def plan_video(

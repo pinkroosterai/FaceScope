@@ -65,6 +65,16 @@ from facescope.geometry import (
     select_output_raster,
     stored_to_display_x,
 )
+from facescope.handoff import (
+    CROP_EXPORT_VERSION,
+    FrameCropPlan,
+    PlanningClip,
+    StaticCropExport,
+    StoredCropSpan,
+    dump_crop_export_json,
+    load_crop_export_json,
+    validate_crop_export,
+)
 from facescope.inspection import (
     ChapterInfo,
     ColorInterpretation,
@@ -78,7 +88,7 @@ from facescope.inspection import (
     probe_media,
 )
 from facescope.motion import DEFAULT_MOTION_PROFILE, MotionProfile
-from facescope.pipeline import PlanningResult, plan_video
+from facescope.pipeline import PlanningResult, plan_frames, plan_video
 from facescope.plan import (
     PLAN_SCHEMA_VERSION,
     AppliedRect,
@@ -128,6 +138,7 @@ from facescope.verification import (
 )
 
 __all__ = [
+    "CROP_EXPORT_VERSION",
     "DEFAULT_MOTION_PROFILE",
     "PLAN_SCHEMA_VERSION",
     "YUNET_MODEL_FILENAME",
@@ -153,6 +164,7 @@ __all__ = [
     "FaceDetector",
     "FaceObservation",
     "FaceScopeError",
+    "FrameCropPlan",
     "GridSpec",
     "ImportanceWeights",
     "InspectedSource",
@@ -166,6 +178,7 @@ __all__ = [
     "PlanEvaluationReport",
     "PlanValidationError",
     "PlanVersionError",
+    "PlanningClip",
     "PlanningPolicy",
     "PlanningResult",
     "ProbeStatus",
@@ -188,6 +201,8 @@ __all__ = [
     "SourceGeometry",
     "SourceIdentity",
     "SourceMismatchError",
+    "StaticCropExport",
+    "StoredCropSpan",
     "StreamIdentity",
     "TargetSpec",
     "TrackingConfig",
@@ -204,14 +219,17 @@ __all__ = [
     "compute_source_identity",
     "display_to_stored_x",
     "draw_debug_overlay",
+    "dump_crop_export_json",
     "dump_plan_json",
     "evaluate_crop_plan",
     "inspect_mkv_source",
     "invert_canvas_box",
     "iter_decoded_bgr_frames",
     "legal_crop_tops",
+    "load_crop_export_json",
     "load_plan_json",
     "make_analysis_transform",
+    "plan_frames",
     "plan_from_dict",
     "plan_static_shot",
     "plan_static_shots",
@@ -233,6 +251,7 @@ __all__ = [
     "select_crop_height",
     "select_output_raster",
     "stored_to_display_x",
+    "validate_crop_export",
     "validate_crop_plan",
     "validate_plan_for_source",
     "verify_model_file",

@@ -176,6 +176,47 @@ make a fresh plan. In a plan,
 `shot.crop` is the best-static baseline and `plan.crop_at_frame(i)` gives the
 actual applied rectangle, including any optional adjustments.
 
+## Plan a cleaned clip for an external renderer
+
+Use `plan_frames()` when your application owns decoding, cleanup, and rendering. Feed
+presentation-ordered `uint8` BGR arrays shaped `(height, width, 3)` from **the same
+post-cleanup clip** you will render. The adapter verifies that the cleaned clip is
+progressive CFR, has one fixed raster and pixel format (`yuv420p`, `yuv422p`, or
+`yuv444p`), and has known rational sample aspect ratio (SAR), frame rate, and exact
+frame count. FaceScope checks array type, shape, and count; BGR arrays don't carry
+proof of the source clock or chroma alignment. The caller owns the frame iterator.
+
+```python
+from facescope import dump_crop_export_json, load_crop_export_json, plan_frames
+
+# Build both bindings with the application's adapter. A PlanningClip combines
+# original source SHA-256 + byte size, selected stream identity, resolved graph
+# SHA-256, and the cleaned clip's raster, format, SAR, rate, and frame count.
+plan = plan_frames(bgr_frames, clip=planning_clip, model_path="models/face_detection_yunet_2023mar.onnx")
+contract = dump_crop_export_json(plan.export_static())
+export = load_crop_export_json(contract, expected_clip=current_render_clip)
+```
+
+Include resolved filter settings and influencing tool/plugin versions in the graph
+digest. Recompute the expected binding for the actual render graph, not from the
+saved export. On a mismatch, discard the export and replan. Review decisions are
+available via `shot.review()`; `plan.with_center_crop_override([0])` produces a new
+plan for the same clip and leaves other shots unchanged.
+
+The version 1 handoff is not a native replay plan. Its spans cover the cleaned clip
+without gaps, use zero-based half-open frame ranges, and describe aligned stored-pixel
+rectangles. For example, VapourSynth can apply a span using `CropAbs` selected by
+`FrameEval`'s cleaned frame index, then scale to the declared output width and height
+and set SAR to 1:1 explicitly. Apply no original-frame index mapping or additional
+border offsets. This handoff is static only; in-shot movement and composition are not
+exported. Native file replay still supports its existing moving and composed crops.
+
+The host application owns muxing, timestamps, and verification of its filtered
+output. Standalone luma verification compares against the unfiltered source and
+is not the acceptance test for a restoration graph. Planning and rendering may
+traverse that graph separately even with one final encode and no full-length
+intermediate file.
+
 ## Choose a policy and inspect results
 
 - **Static** (default) holds one aligned crop per detected shot. A shot without

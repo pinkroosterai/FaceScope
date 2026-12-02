@@ -426,12 +426,13 @@ def _validate_non_empty_token(raw: object, *, field: str) -> str:
     return raw
 
 
+def _validate_sha256_digest(raw: object, *, field: str) -> None:
+    if not isinstance(raw, str) or not _SHA256_RE.fullmatch(raw):
+        raise PlanValidationError(f"{field} must match 'sha256:<64 lowercase hex chars>'")
+
+
 def _validate_source_identity(source: SourceIdentity) -> None:
-    raw_sha = cast(object, source.content_sha256)
-    if not isinstance(raw_sha, str) or not _SHA256_RE.match(raw_sha):
-        raise PlanValidationError(
-            "source.content_sha256 must match 'sha256:<64 lowercase hex chars>'"
-        )
+    _validate_sha256_digest(source.content_sha256, field="source.content_sha256")
     require_positive_int(source.byte_size, field="source.byte_size")
 
 

@@ -593,10 +593,42 @@ def _iter_analyzed_shots(
     control: ExecutionControl | None = None,
     analysis_window: int | None = None,
 ) -> Generator[tuple[int, int, list[FaceObservation]]]:
+    """Decode a standalone file into the shared bounded shot analyzer."""
+    check = None if control is None or control.cancel is None else control.check
+    with closing(iter_decoded_bgr_frames(inspected, check=check)) as frames:
+        yield from analyze_frame_shots(
+            frames,
+            geometry=inspected.source_geometry,
+            frame_rate=inspected.frame_rate,
+            face_detector=face_detector,
+            model_path=model_path,
+            cut_detector=cut_detector,
+            canvas_size=canvas_size,
+            tracking_config=tracking_config,
+            expected_model_sha256=expected_model_sha256,
+            control=control,
+            analysis_window=analysis_window,
+        )
+
+
+def analyze_frame_shots(
+    frames: Iterable[NDArray[np.uint8]],
+    *,
+    geometry: SourceGeometry,
+    frame_rate: Fraction,
+    face_detector: FaceDetector | None = None,
+    model_path: str | os.PathLike[str] | None = None,
+    cut_detector: CutDetector | None = None,
+    canvas_size: tuple[int, int] | None = None,
+    tracking_config: TrackingConfig | None = None,
+    expected_model_sha256: str | None = YUNET_MODEL_SHA256,
+    control: ExecutionControl | None = None,
+    analysis_window: int | None = None,
+) -> Generator[tuple[int, int, list[FaceObservation]]]:
     """Spool detections during the cut pass, then associate one real shot at a time."""
     if face_detector is not None:
         effective_canvas = face_detector.input_size
-        transform = make_analysis_transform(inspected.source_geometry, canvas_size=effective_canvas)
+        transform = make_analysis_transform(geometry, canvas_size=effective_canvas)
         detector: FaceDetector = face_detector
     else:
         if model_path is None:
@@ -604,7 +636,7 @@ def _iter_analyzed_shots(
                 f"No face_detector or model_path provided; supply local {YUNET_MODEL_FILENAME} "
                 f"from {YUNET_MODEL_PROVENANCE}"
             )
-        transform = make_analysis_transform(inspected.source_geometry, canvas_size=canvas_size)
+        transform = make_analysis_transform(geometry, canvas_size=canvas_size)
         check_media_raster(
             transform.canvas_width,
             transform.canvas_height,
@@ -625,14 +657,27 @@ def _iter_analyzed_shots(
             error=AnalysisError,
         )
     c_detector: CutDetector = AdaptiveCutDetector() if cut_detector is None else cut_detector
-    count = inspected.source_geometry.frame_count
+    count = geometry.frame_count
     check = None if control is None or control.cancel is None else control.check
     cfg = TrackingConfig() if tracking_config is None else tracking_config
-    left, right = inspected.source_geometry.active_columns
+    left, right = geometry.active_columns
+    shape = (geometry.stored_height, geometry.stored_width, 3)
+    feed_complete = False
     with tempfile.TemporaryFile() as spool:
 
-        def detect_and_yield(frames: Iterable[NDArray[np.uint8]]) -> Generator[NDArray[np.uint8]]:
+        def detect_and_yield() -> Generator[NDArray[np.uint8]]:
+            nonlocal feed_complete
+            seen = 0
             for idx, frame in enumerate(frames):
+                if idx >= count:
+                    raise AnalysisError(f"Frame feed exceeds declared count {count}")
+                if (
+                    not isinstance(cast(object, frame), np.ndarray)
+                    or frame.dtype != np.uint8
+                    or frame.shape != shape
+                ):
+                    raise AnalysisError(f"Frame {idx} must be a uint8 BGR array of shape {shape}")
+                seen += 1
                 canvas = prepare_canvas(frame[:, left:right], transform)
                 inverted: list[_DisplayDetection] = []
                 for raw in detector.detect(canvas):
@@ -651,18 +696,18 @@ def _iter_analyzed_shots(
                 if control is not None:
                     control.report(ProgressEvent(ProgressStage.PLANNING, idx + 1, count))
                 yield canvas
+            if seen != count:
+                raise AnalysisError(f"Frame feed declared {count} frames but yielded {seen}")
+            feed_complete = True
 
-        with (
-            closing(iter_decoded_bgr_frames(inspected, check=check)) as decoded,
-            closing(detect_and_yield(decoded)) as canvases,
-        ):
-            shot_ranges = c_detector.detect_cuts(
-                canvases, frame_rate=inspected.frame_rate, frame_count=count
-            )
+        with closing(detect_and_yield()) as canvases:
+            shot_ranges = c_detector.detect_cuts(canvases, frame_rate=frame_rate, frame_count=count)
             # Custom cutters may return before consuming any frames.
             for _ in canvases:
                 pass
 
+        if not feed_complete:
+            raise AnalysisError("Cut detector did not permit validation of the complete frame feed")
         expected = 0
         for start, end in shot_ranges:
             if (
