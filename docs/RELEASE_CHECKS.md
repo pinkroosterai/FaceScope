@@ -1,0 +1,64 @@
+# Installed release checks
+
+Use this opt-in check to verify a wheel or source distribution with the real CPU
+YuNet detector. It requires no checkout dependencies at runtime and does not run
+as part of default `pytest`. An omitted or skipped smoke is not a pass.
+
+## Verified baseline
+
+The first release targets Linux x86-64 on glibc with CPython 3.12, 3.13 or 3.14.
+The checks use FFmpeg and FFprobe 6.1.1 from Ubuntu, including FFV1 decoding and
+encoding and libx264 encoding, and the `sendcmd`, `crop`, `scale`, `setsar` and
+`settb` filters. Other builds and platforms are untested. The runtime dependencies
+resolved to NumPy 2.5.5, OpenCV headless 5.1.0.95 and PySceneDetect headless 0.7.3.
+
+## Build and provision
+
+From the source root, run `uv build` and record the paths and hashes of the two
+artifacts. Copy `tests/smoke_installed.py` to a separate working directory. Use
+that working directory for the following commands. Assets are fetched explicitly;
+FaceScope does not download them during planning or replay.
+
+```bash
+curl --fail --location --output portrait.png \
+  https://raw.githubusercontent.com/scikit-image/scikit-image/e8a42ba85aaf5fd9322ef9ca51bc21063b22fcae/skimage/data/astronaut.png
+curl --fail --location --output yunet.onnx \
+  https://media.githubusercontent.com/media/opencv/opencv_zoo/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
+sha256sum portrait.png yunet.onnx
+```
+
+Expected SHA-256 values:
+
+| Asset | SHA-256 |
+| --- | --- |
+| `portrait.png` | `88431cd9653ccd539741b555fb0a46b61558b301d4110412b5bc28b5e3ea6cb5` |
+| `yunet.onnx` | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` |
+
+Portrait credit: NASA / Eileen Collins (S99-00858), sourced from
+[scikit-image's pinned test image](https://github.com/scikit-image/scikit-image/blob/e8a42ba85aaf5fd9322ef9ca51bc21063b22fcae/skimage/data/_fetchers.py),
+whose documentation identifies it as public domain. The check uses it only as a
+technical fixture; it does not imply NASA or Collins's endorsement. See
+[NASA's imagery guidelines](https://www.nasa.gov/nasa-brand-center/images-and-media/)
+and [third-party notices](../LICENSES.md). Neither asset is bundled.
+
+## Verify each artifact independently
+
+Set `WHEEL` and `SDIST` to absolute paths. Run with a fresh environment for
+**each** artifact and Python minor. For example, on Python 3.12:
+
+```bash
+uv venv --python 3.12 wheel-312
+uv pip install --python wheel-312/bin/python "$WHEEL"
+wheel-312/bin/python -I smoke_installed.py --portrait portrait.png --model yunet.onnx
+
+uv venv --python 3.12 sdist-312
+uv pip install --python sdist-312/bin/python "$SDIST"
+sdist-312/bin/python -I smoke_installed.py --portrait portrait.png --model yunet.onnx
+```
+
+Repeat with 3.13 and 3.14. Record the Python and FFmpeg versions, `uv pip freeze`
+for each environment, artifact hashes and smoke output. A pass requires evidence
+near the visible upper face, the expected crop retention, and successful default
+verification of a replay loaded from JSON after removing the temporary model.
+The smoke also checks errors for missing media tools and for missing or incorrect
+weights. It exits nonzero on any failure.

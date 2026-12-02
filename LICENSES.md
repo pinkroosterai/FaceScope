@@ -14,7 +14,7 @@ Every runtime, build, and development dependency (and model weight artifact) mus
 
 | Artifact | License | Size | SHA-256 | Provenance |
 | --- | --- | --- | --- | --- |
-| `face_detection_yunet_2023mar.onnx` | MIT | 232,589 bytes | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` | `https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx` |
+| `face_detection_yunet_2023mar.onnx` | [MIT notice](https://raw.githubusercontent.com/opencv/opencv_zoo/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet/LICENSE), © 2020 Shiqi Yu | 232,589 bytes | `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4` | [OpenCV Zoo, commit `f12e127`](https://media.githubusercontent.com/media/opencv/opencv_zoo/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet/face_detection_yunet_2023mar.onnx) |
 
 ## Build and Development Dependencies
 

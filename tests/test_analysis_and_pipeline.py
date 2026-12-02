@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import socket
 import subprocess
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
@@ -17,7 +16,6 @@ from numpy.typing import NDArray
 
 import facescope.pipeline as pipeline
 from facescope import (
-    YUNET_MODEL_FILENAME,
     AdaptiveCutDetector,
     AnalysisError,
     CompositionReason,
@@ -644,38 +642,6 @@ def test_empty_observations_yield_centered_shot_while_missing_model_errors(
     bad_weights.write_bytes(b"corrupt-weights")
     with pytest.raises(AnalysisError, match="SHA-256 mismatch"):
         plan_video(clip, model_path=bad_weights)
-
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == ""
-
-
-def test_real_yunet_on_provisioned_face_sample_without_network_or_leakage(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    model_path = repo_root / "models" / YUNET_MODEL_FILENAME
-    sample_path = repo_root / "clips" / "0009.mkv"
-    if not model_path.is_file() or not sample_path.is_file():
-        pytest.skip("Local YuNet model or clips/0009.mkv fixture not provisioned")
-
-    def _forbid_network(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("Network access is forbidden during offline CPU planning")
-
-    monkeypatch.setattr(socket, "create_connection", _forbid_network)
-    before_log_level = cv2.utils.logging.getLogLevel()
-
-    result = plan_video(sample_path, model_path=model_path)
-
-    after_log_level = cv2.utils.logging.getLogLevel()
-    assert after_log_level == before_log_level
-    assert result.analysis_seconds >= 0.0
-    assert any(
-        shot.reason in {CropReason.ALL_FACES_RETAINED, CropReason.INFEASIBLE_BEST_RETENTION}
-        and len(shot.protected_regions) > 0
-        for shot in result.plan.shots
-    )
 
     captured = capsys.readouterr()
     assert captured.out == ""

@@ -4,14 +4,15 @@ FaceScope is a pure-Python video reframing library for converting narrow progres
 
 ## Requirements & Offline Setup
 
-- Python `>=3.12` and `uv`
+- Verified on Linux x86-64 with CPython 3.12–3.14; other platforms are untested
+- `uv` for the checkout setup shown here
 - `ffmpeg` and `ffprobe` on `PATH` (with `libx264`)
 - Local CPU YuNet face detection weights (not bundled in Git or the wheel):
 
 ```bash
 mkdir -p models
 curl -fsSL -L -o models/face_detection_yunet_2023mar.onnx \
-  https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
+  https://media.githubusercontent.com/media/opencv/opencv_zoo/f12e12798e8314f7c074a6656816c048dcc95b7a/models/face_detection_yunet/face_detection_yunet_2023mar.onnx
 ```
 
 Expected SHA-256: `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`.
@@ -136,6 +137,8 @@ Save and replay the selected plan as above; replay uses the recorded rows withou
 3. Inspect the four-path diagnostic to check individual frames. Weighted retention uses only observed faces; it is absent for shots without observations. Clip counts count individual observations, not people. Travel is in aligned source rows, stationary ratio is the share of unchanged adjacent frame pairs, and peak speed, acceleration and jerk are normalized by crop height. Cuts contribute no motion, and too-short shots have no value for derivatives they cannot measure. Timing ratios are wall seconds per second of source footage. The smoothed tracker is an evaluation control, not a production policy.
 
 ## Checks
+
+See [release checks](docs/RELEASE_CHECKS.md) for clean installs and the opt-in real-detector smoke.
 
 ```bash
 uv build
