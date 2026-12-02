@@ -1,6 +1,6 @@
 # FaceScope
 
-FaceScope is a Python library that reframes narrow video as widescreen without
+FaceScope is a Python library and command-line tool that reframes narrow video as widescreen without
 stretching the picture. Instead of cutting the same amount from the top and
 bottom throughout a video, it detects faces with CPU YuNet and chooses a fixed
 vertical crop for each shot. It uses display aspect ratio, so non-square source
@@ -52,7 +52,20 @@ printf '%s  %s\n' \
   models/face_detection_yunet_2023mar.onnx | sha256sum --check
 ```
 
-## Plan and render a 16:9 video
+## Convert a 16:9 video from the terminal
+
+With the virtual environment on `PATH`, run:
+
+```bash
+facescope clip.mkv wide.mkv --model models/face_detection_yunet_2023mar.onnx
+```
+
+FaceScope plans, renders and verifies the video in one command without saving a
+crop plan. Choose a new output name in an existing writable directory on a
+filesystem that supports hard links. The command never overwrites an existing
+file. Run `facescope --help` for inputs and exit statuses.
+
+## Plan and render a 16:9 video in Python
 
 ```python
 from pathlib import Path
@@ -87,11 +100,11 @@ retention and passes the motion and clipping checks. It does not always move.
   verification checks frame timing, crop alignment through decoded luma, and
   copied-stream payload and timing. It does not fix pre-existing lip sync or
   guarantee visual composition.
-- Use trusted local files. Replay may overwrite an existing destination **after
+- Use trusted local files. Python replay may overwrite an existing destination **after
   successful verification**; it rejects the source itself as the destination.
   Saved plans include source fingerprints, timing and face-derived geometry.
 
-See the [Python usage and troubleshooting guide](docs/USAGE.md),
+See the [CLI and Python usage guide](docs/USAGE.md),
 [developer and release checks](docs/RELEASE_CHECKS.md), and
 [third-party and model notices](LICENSES.md). FaceScope itself is available under
 [the MIT license](LICENSE).

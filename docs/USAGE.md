@@ -1,7 +1,38 @@
-# Python usage
+# FaceScope usage
 
-Start with the [install and quickstart](../README.md). FaceScope is a library,
-not a command-line application. Use `plan_video` and `replay_crop_plan` for
+## Command-line conversion
+
+Follow the [installation and model setup](../README.md#install), then put the
+virtual environment's `bin` directory on `PATH`. With FFmpeg and FFprobe on
+`PATH`, run:
+
+```bash
+facescope clip.mkv wide.mkv --model models/face_detection_yunet_2023mar.onnx
+```
+
+Use a supported local Matroska source and the pinned model. The command uses
+static, shot-aware framing and square-pixel 16:9 output. It does not save a crop
+plan or fetch weights. The destination must be a new name in an existing writable
+local directory whose filesystem supports hard links. Existing files, symlinks
+and source aliases are not replaced, even if a file appears during conversion.
+
+On success, stdout contains only the supplied destination path, followed by a
+newline. Stage updates and diagnostics go to stderr. Status `0` means success
+(or explicit `--help`); `2` means invalid arguments; `1` means failure. Ctrl-C
+interrupts the command (typically shell status `130` on Linux). If Ctrl-C or a
+closed stdout pipe occurs after publication, check the destination: the verified
+output is not rolled back.
+
+| If the command reports… | What to do |
+| --- | --- |
+| Missing media tools or capabilities | Check that `ffmpeg` and `ffprobe` are on `PATH` and match the [verified baseline](RELEASE_CHECKS.md#verified-baseline). |
+| An unreadable or mismatched model | Check `--model` and verify the checksum in the setup instructions. |
+| A source or verification error | Check the tool versions, source readability and [supported media limits](../README.md#supported-media-and-limitations). Do not use an unverified output. |
+| An unusable or occupied destination | Pick an unused name and check the parent directory's permissions, available space and hard-link support. |
+
+## Python library
+
+Use `plan_video` and `replay_crop_plan` for
 normal conversions; use `inspect_mkv_source` to check a source independently.
 The exported geometry, solver evidence, and diagnostic helpers are lower-level
 building blocks, not necessary to integrate the library.
@@ -70,7 +101,7 @@ Keep source files unchanged during processing. Use trusted local files and plans
 FaceScope is not a sandbox for arbitrary uploads. Planning and replay are local,
 but JSON plans retain face-box and optional eye geometry, frame timing, and a
 source digest. Diagnostic media can expose recognizable faces. Share them only
-when appropriate. With default verification enabled, replay replaces an existing
+when appropriate. With default verification enabled, Python replay replaces an existing
 destination after verification; use a new output path if you need to keep it.
 
 Verification compares picture geometry, color tags, frame timing and decoded

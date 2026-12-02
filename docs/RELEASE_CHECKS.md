@@ -23,7 +23,8 @@ picture or timestamp expectation, not only a saved-plan snapshot.
 ## Build and provision
 
 From the source root, run `uv build` and record the paths and hashes of the two
-artifacts. Copy `tests/smoke_installed.py` to a separate working directory. Use
+artifacts. Copy `tests/smoke_installed.py` and `tests/smoke_cli_installed.py` to a
+separate working directory. Use
 that working directory for the following commands. Assets are fetched explicitly;
 FaceScope does not download them during planning or replay.
 
@@ -70,3 +71,25 @@ near the visible upper face, the expected crop retention, and successful default
 verification of a replay loaded from JSON after removing the temporary model.
 The smoke also checks errors for missing media tools and for missing or incorrect
 weights. It exits nonzero on any failure.
+
+## Verify the installed CLI without networking
+
+After provisioning, run the following from the separate working directory, with
+networking disabled. This Linux example uses a fresh network namespace; use a
+network-disabled container or VM if your host does not allow `unshare -Urn`.
+Repeat `ENV` for each of the six independent installs (`wheel-312`, `sdist-312`,
+and their 3.13 and 3.14 equivalents).
+
+```bash
+ENV=wheel-312
+unshare -Urn "$ENV/bin/python" -I smoke_cli_installed.py \
+  --command "$ENV/bin/facescope" --portrait portrait.png --model yunet.onnx
+```
+
+The check runs the installed entry point with pipes and a pseudo-terminal. It
+checks plain help without tools, bad arguments, missing tools, Ctrl-C and a
+closed stdout pipe. The short conversion uses non-square source pixels and the
+pinned weights. A pass requires the expected 16:9 square-pixel geometry, an
+upper-face crop rather than the center crop, and unchanged audio payload and
+packet timing. Record the output separately from the library smoke. Do not
+count a skipped or network-enabled run as an offline pass.
