@@ -260,6 +260,43 @@ def test_non_mkv_and_malformed_rejected(tmp_path: Path) -> None:
         inspect_mkv_source(corrupt)
 
 
+def test_probe_capture_rejects_inventory_over_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "probe.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=160x120",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "ffv1",
+        str(source),
+    )
+    monkeypatch.setattr("facescope.inspection.MAX_PROBE_BYTES", 64)
+    with pytest.raises(InspectionError, match="ffprobe inventory exceeds 64 bytes"):
+        inspect_mkv_source(source)
+
+
+def test_oversized_source_rejected_without_decoding(tmp_path: Path) -> None:
+    source = tmp_path / "oversized.mkv"
+    _run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=1922x32:rate=25",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "ffv1",
+        str(source),
+    )
+    with pytest.raises(InspectionError, match="Source raster 1922x32 exceeds media limits"):
+        inspect_mkv_source(source)
+
+
 def test_cover_picture_before_moving_stream_rejected(tmp_path: Path) -> None:
     source = tmp_path / "ambiguous.mkv"
     source.write_bytes(b"mocked by ffprobe fixture")

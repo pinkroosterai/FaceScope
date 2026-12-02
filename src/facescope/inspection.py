@@ -11,7 +11,8 @@ from fractions import Fraction
 from pathlib import Path
 from typing import cast
 
-from facescope._media import run_media
+from facescope._limits import MAX_PROBE_BYTES, check_frame_count, check_media_raster
+from facescope._media import media_pipe
 from facescope.errors import FaceScopeError, InspectionError, PlanValidationError
 from facescope.plan import (
     GridSpec,
@@ -101,15 +102,15 @@ def preflight_inspection_capabilities() -> str:
 def _run_ffprobe(
     ffprobe_bin: str, args: list[str], *, error: type[FaceScopeError] = InspectionError
 ) -> dict[str, object]:
-    proc = run_media(
-        [ffprobe_bin, "-v", "error", *args, "-of", "json"], error=error, stage="ffprobe"
-    )
-    if proc.returncode != 0:
-        detail = proc.stderr.decode("utf-8", errors="replace").strip().splitlines()
-        msg = detail[-1] if detail else f"exit code {proc.returncode}"
-        raise error(f"ffprobe failed: {msg}")
+    cmd = [ffprobe_bin, "-v", "error", *args, "-of", "json=compact=1"]
+    payload = bytearray()
+    with media_pipe(cmd, mode="read", error=error, stage="ffprobe") as pipe:
+        while chunk := pipe.read(min(65536, MAX_PROBE_BYTES + 1 - len(payload))):
+            payload.extend(chunk)
+            if len(payload) > MAX_PROBE_BYTES:
+                raise error(f"ffprobe inventory exceeds {MAX_PROBE_BYTES} bytes")
     try:
-        parsed: object = json.loads(proc.stdout)
+        parsed: object = json.loads(payload)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise error(f"ffprobe returned invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -340,11 +341,6 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
     if not path.is_file():
         raise InspectionError(f"Source path is not a readable file: {path}")
 
-    try:
-        source_id = compute_source_identity(path)
-    except PlanValidationError as exc:
-        raise InspectionError(str(exc)) from exc
-
     container_info = _run_ffprobe(
         ffprobe_bin,
         ["-show_format", "-show_streams", "-show_chapters", str(path)],
@@ -417,6 +413,7 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
         or height <= 0
     ):
         raise InspectionError(f"Invalid video stream dimensions: {width!r}x{height!r}")
+    check_media_raster(width, height, label="Source raster", error=InspectionError)
 
     pix_fmt_obj = video.get("pix_fmt")
     if not isinstance(pix_fmt_obj, str) or not pix_fmt_obj.strip():
@@ -474,11 +471,20 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
     # Decode all frames in presentation order to prove progressive, SDR, geometry, and CFR
     frame_info = _run_ffprobe(
         ffprobe_bin,
-        ["-select_streams", str(stream_index), "-show_frames", str(path)],
+        [
+            "-select_streams",
+            str(stream_index),
+            "-show_entries",
+            "frame=width,height,pix_fmt,sample_aspect_ratio,interlaced_frame,repeat_pict,"
+            "pts_time,best_effort_timestamp_time,color_range,color_space,color_transfer,"
+            "color_primaries,chroma_location:frame_tags=rotate:frame_side_data=side_data_type,rotation",
+            str(path),
+        ],
     )
     raw_frames = frame_info.get("frames")
     if not isinstance(raw_frames, list) or not raw_frames:
         raise InspectionError(f"Video stream {stream_index} decoded 0 frames")
+    check_frame_count(len(cast(list[object], raw_frames)), error=InspectionError)
 
     pts_times: list[Fraction] = []
     frame_color_baseline: ColorInterpretation | None = None
@@ -572,6 +578,11 @@ def inspect_mkv_source(source_path: str | os.PathLike[str]) -> InspectedSource:
         ),
         bits_per_raw_sample=bits_raw,
     )
+
+    try:
+        source_id = compute_source_identity(path)
+    except PlanValidationError as exc:
+        raise InspectionError(str(exc)) from exc
 
     return InspectedSource(
         path=path,

@@ -25,6 +25,7 @@ from facescope import (
     FaceObservation,
     GridSpec,
     InspectedSource,
+    InspectionError,
     PlanningPolicy,
     PlanValidationError,
     RawDetection,
@@ -533,6 +534,21 @@ def test_replay_preserves_existing_destination_on_mismatch_corruption_and_interr
     with pytest.raises(renderer.RenderError, match="Unsupported output raster chroma grid"):
         replay_crop_plan(unsupported, source, dest)
     assert dest.read_bytes() == sentinel_bytes
+
+    huge_dar = Fraction(2000, 1)
+    with pytest.raises(PlanValidationError, match="Output raster 4000x2 exceeds media limits"):
+        plan_video(source, target_dar=huge_dar)
+    big_raster = replace(planned.plan.target, dar=huge_dar, output_width=4000, output_height=2)
+    with pytest.raises(renderer.RenderError, match="Output raster 4000x2 exceeds media limits"):
+        replay_crop_plan(replace(planned.plan, target=big_raster), source, dest)
+    with monkeypatch.context() as patch:
+        patch.setattr("facescope._limits.MAX_VIDEO_FRAMES", 4)
+        with pytest.raises(InspectionError, match="Video frame inventory 6 exceeds limit 4"):
+            plan_video(source)
+        with pytest.raises(renderer.RenderError, match="Video frame inventory 6 exceeds limit 4"):
+            replay_crop_plan(planned.plan, source, dest)
+    assert dest.read_bytes() == sentinel_bytes
+    assert list(dest_dir.iterdir()) == [dest]
 
     # Simulate a candidate that lost its trailing audio stream; exercise real verification.
     run_media = renderer.run_media

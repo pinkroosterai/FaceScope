@@ -453,8 +453,9 @@ def test_eye_evidence_stays_with_its_detection_across_gap_and_cut(
         def detect_cuts(
             self, frames_bgr: Iterable[NDArray[np.uint8]], *, frame_rate: Fraction, frame_count: int
         ) -> tuple[tuple[int, int], ...]:
-            assert len(list(frames_bgr)) == frame_count == 5
-            assert frame_rate == 10
+            # A caller-supplied cutter may use known boundaries and consume only a prefix.
+            assert next(iter(frames_bgr)).shape == (160, 160, 3)
+            assert frame_count == 5 and frame_rate == 10
             return ((0, 3), (3, 5))
 
     with_eyes, without_eyes = Detector(strip_eyes=False), Detector(strip_eyes=True)

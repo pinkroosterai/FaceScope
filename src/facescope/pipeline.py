@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import cast
 
+from facescope._limits import check_media_raster
 from facescope.analysis import (
     YUNET_MODEL_SHA256,
     CutDetector,
@@ -200,7 +201,10 @@ def plan_video(
     resolved_grid = GridSpec(x_step=2, y_step=2) if output_grid is None else output_grid
     output_pixel_format(resolved_grid)
     inspected = inspect_mkv_source(source_path)
-    select_output_raster(inspected.source_geometry, target_dar, resolved_grid)
+    target = select_output_raster(inspected.source_geometry, target_dar, resolved_grid)
+    check_media_raster(
+        target.output_width, target.output_height, label="Output raster", error=PlanValidationError
+    )
 
     started = time.perf_counter()
     shot_ranges, observations = analyze_video(

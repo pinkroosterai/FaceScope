@@ -23,6 +23,14 @@ Install dependencies into the local environment:
 uv sync
 ```
 
+## Media limits
+
+Planning and replay support source and output rasters up to 1920 pixels per side
+and 2,073,600 pixels total, with at most 180,000 decoded video frames. Each FFprobe
+metadata response is capped at 96 MiB. Planning and default picture verification
+stream decoded frames; metadata and face observations can still grow with the
+video length. These limits are not a guarantee of peak memory or runtime.
+
 ## Python Example: Plan, Save, Replay, Evaluate & Compare
 
 ```python

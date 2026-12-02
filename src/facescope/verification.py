@@ -6,7 +6,8 @@ import hashlib
 import os
 import shutil
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -15,7 +16,7 @@ from typing import cast
 import cv2
 import numpy as np
 
-from facescope._media import run_media
+from facescope._media import media_pipe, run_media
 from facescope.errors import VerificationError
 from facescope.geometry import output_pixel_format
 from facescope.inspection import (
@@ -135,40 +136,41 @@ def _decode_gray_frames(
     width: int,
     height: int,
     expected_count: int,
-) -> list[np.ndarray[tuple[int, int], np.dtype[np.uint8]]]:
+) -> Generator[np.ndarray[tuple[int, int], np.dtype[np.uint8]]]:
     frame_bytes = width * height
-    proc = run_media(
-        [
-            ffmpeg_bin,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-i",
-            str(media_path),
-            "-map",
-            f"0:{stream_index}",
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "-",
-        ],
-        error=VerificationError,
-        stage="FFmpeg picture check decoding",
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise VerificationError(f"Failed decoding frames for picture check ({media_path}): {err}")
-    if len(proc.stdout) != frame_bytes * expected_count:
-        raise VerificationError(
-            f"Decoded byte mismatch for {media_path}: expected {frame_bytes * expected_count}, "
-            f"got {len(proc.stdout)}"
-        )
-    arr = np.frombuffer(proc.stdout, dtype=np.uint8).reshape((expected_count, height, width))
-    return [arr[i] for i in range(expected_count)]
+    cmd = [
+        ffmpeg_bin,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-i",
+        str(media_path),
+        "-map",
+        f"0:{stream_index}",
+        "-fps_mode",
+        "passthrough",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "-",
+    ]
+    with media_pipe(
+        cmd, mode="read", error=VerificationError, stage=f"FFmpeg picture check ({media_path})"
+    ) as pipe:
+        for idx in range(expected_count):
+            chunk = pipe.read(frame_bytes)
+            if len(chunk) != frame_bytes:
+                raise VerificationError(
+                    f"Short picture decode for {media_path} at frame {idx}/{expected_count}: "
+                    f"expected {frame_bytes} bytes, got {len(chunk)}"
+                )
+            yield np.frombuffer(chunk, dtype=np.uint8).reshape((height, width))
+        if pipe.read(1):
+            raise VerificationError(
+                f"Picture decode for {media_path} exceeds expected {expected_count} frames"
+            )
 
 
 def _compare_streams(
@@ -432,20 +434,22 @@ def verify_rendered_output(
         )
         worst_err = 0.0
         worst_frame = -1
-        for idx, (src_luma, out_luma) in enumerate(zip(src_frames, out_frames, strict=True)):
-            crop = plan.crop_at_frame(idx)
-            top = int(crop.top)
-            bottom = int(crop.bottom)
-            cropped = src_luma[top:bottom, :]
-            expected = cv2.resize(
-                cropped,
-                (plan.target.output_width, plan.target.output_height),
-                interpolation=cv2.INTER_CUBIC,
-            )
-            err = float(np.mean(np.abs(out_luma.astype(np.float32) - expected.astype(np.float32))))
-            if err > worst_err:
-                worst_err = err
-                worst_frame = idx
+        with closing(src_frames), closing(out_frames):
+            for idx, (src_luma, out_luma) in enumerate(zip(src_frames, out_frames, strict=True)):
+                crop = plan.crop_at_frame(idx)
+                top = int(crop.top)
+                bottom = int(crop.bottom)
+                cropped = src_luma[top:bottom, :]
+                expected = cv2.resize(
+                    cropped,
+                    (plan.target.output_width, plan.target.output_height),
+                    interpolation=cv2.INTER_CUBIC,
+                )
+                delta = out_luma.astype(np.float32) - expected.astype(np.float32)
+                err = float(np.mean(np.abs(delta)))
+                if err > worst_err:
+                    worst_err = err
+                    worst_frame = idx
         checks.append(
             VerificationCheck(
                 name="picture_markers",

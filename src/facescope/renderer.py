@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from facescope._limits import check_frame_count, check_media_raster
 from facescope._media import run_media
 from facescope.errors import RenderError, SourceMismatchError, VerificationError
 from facescope.geometry import output_pixel_format
@@ -92,7 +93,6 @@ def replay_crop_plan(
     luma_tolerance: float = 4.0,
 ) -> ReplayResult:
     """Revalidate a saved plan against source bytes/stream, render once, verify, and publish."""
-    ffmpeg_bin, _ = preflight_replay_capabilities()
     src_path = Path(source_path)
     dest_path = Path(destination_path)
 
@@ -100,6 +100,20 @@ def replay_crop_plan(
         raise RenderError("Destination path must differ from source path")
 
     out_pix_fmt = output_pixel_format(plan.target.grid, error=RenderError)
+    check_media_raster(
+        plan.target.output_width,
+        plan.target.output_height,
+        label="Output raster",
+        error=RenderError,
+    )
+    check_media_raster(
+        plan.source_geometry.stored_width,
+        plan.source_geometry.stored_height,
+        label="Source raster",
+        error=RenderError,
+    )
+    check_frame_count(plan.source_geometry.frame_count, error=RenderError)
+    ffmpeg_bin, _ = preflight_replay_capabilities()
     validate_plan_for_source(plan, src_path)
     inspected = inspect_mkv_source(src_path)
     if inspected.stream_identity != plan.stream:

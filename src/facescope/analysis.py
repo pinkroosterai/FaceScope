@@ -19,6 +19,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scenedetect import AdaptiveDetector, FrameTimecode  # pyright: ignore[reportMissingTypeStubs]
 
+from facescope._limits import check_media_raster
 from facescope._media import media_pipe
 from facescope.errors import AnalysisError
 from facescope.inspection import InspectedSource
@@ -88,7 +89,7 @@ class FaceDetector(Protocol):
 
 
 class CutDetector(Protocol):
-    """Protocol for presentation-ordered shot-boundary detectors."""
+    """Protocol for shot detectors consuming a one-pass, read-only stream of canvases."""
 
     def detect_cuts(
         self,
@@ -540,24 +541,17 @@ def iter_decoded_bgr_frames(inspected: InspectedSource) -> Generator[NDArray[np.
         "bgr24",
         "-",
     ]
-    decoded_count = 0
     with media_pipe(cmd, mode="read", error=AnalysisError, stage="FFmpeg decode") as pipe:
-        while True:
+        for index in range(expected_frames):
             chunk = pipe.read(frame_bytes)
-            if not chunk:
-                break
             if len(chunk) != frame_bytes:
                 raise AnalysisError(
-                    f"Truncated frame decoded at index {decoded_count}: "
+                    f"Short picture decode at frame {index}/{expected_frames}: "
                     f"expected {frame_bytes} bytes, got {len(chunk)}"
                 )
-            arr = np.frombuffer(chunk, dtype=np.uint8).reshape((height, width, 3)).copy()
-            decoded_count += 1
-            yield arr
-    if decoded_count != expected_frames:
-        raise AnalysisError(
-            f"Decoded {decoded_count} frames, expected {expected_frames} from inspection"
-        )
+            yield np.frombuffer(chunk, dtype=np.uint8).reshape((height, width, 3)).copy()
+        if pipe.read(1):
+            raise AnalysisError(f"Picture decode exceeds expected {expected_frames} frames")
 
 
 def analyze_video(
@@ -582,31 +576,53 @@ def analyze_video(
                 f"from {YUNET_MODEL_PROVENANCE}"
             )
         transform = make_analysis_transform(inspected.source_geometry, canvas_size=canvas_size)
+        check_media_raster(
+            transform.canvas_width,
+            transform.canvas_height,
+            label="Analysis canvas",
+            error=AnalysisError,
+        )
         detector = YuNetFaceDetector(
             model_path,
             (transform.canvas_width, transform.canvas_height),
             expected_sha256=expected_model_sha256,
         )
 
+    if face_detector is not None:
+        check_media_raster(
+            transform.canvas_width,
+            transform.canvas_height,
+            label="Analysis canvas",
+            error=AnalysisError,
+        )
     c_detector: CutDetector = AdaptiveCutDetector() if cut_detector is None else cut_detector
-    with closing(iter_decoded_bgr_frames(inspected)) as decoded:
-        canvases = [prepare_canvas(frame, transform) for frame in decoded]
-    shot_ranges = c_detector.detect_cuts(
-        canvases,
-        frame_rate=inspected.frame_rate,
-        frame_count=inspected.source_geometry.frame_count,
-    )
-
     frame_detections: list[list[_DisplayDetection]] = []
-    for canvas in canvases:
-        raw_dets = detector.detect(canvas)
-        inverted: list[_DisplayDetection] = []
-        for raw in raw_dets:
-            box = invert_canvas_box(raw, transform)
-            if box is not None:
-                eyes = _invert_canvas_eyes(raw.eyes, transform, box)
-                inverted.append(box if eyes is None else (*box, eyes))
-        frame_detections.append(inverted)
+
+    def detect_and_yield(frames: Iterable[NDArray[np.uint8]]) -> Generator[NDArray[np.uint8]]:
+        for frame in frames:
+            canvas = prepare_canvas(frame, transform)
+            inverted: list[_DisplayDetection] = []
+            for raw in detector.detect(canvas):
+                box = invert_canvas_box(raw, transform)
+                if box is not None:
+                    eyes = _invert_canvas_eyes(raw.eyes, transform, box)
+                    inverted.append(box if eyes is None else (*box, eyes))
+            frame_detections.append(inverted)
+            yield canvas
+
+    with (
+        closing(iter_decoded_bgr_frames(inspected)) as decoded,
+        closing(detect_and_yield(decoded)) as canvases,
+    ):
+        shot_ranges = c_detector.detect_cuts(
+            canvases,
+            frame_rate=inspected.frame_rate,
+            frame_count=inspected.source_geometry.frame_count,
+        )
+        # A custom cutter can return boundaries without reading to the end.
+        # Still detect every frame and exhaust the decoder's count/error check.
+        for _ in canvases:
+            pass
 
     observations = associate_shot_tracks(shot_ranges, frame_detections, config=tracking_config)
     return shot_ranges, observations
