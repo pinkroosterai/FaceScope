@@ -1,8 +1,18 @@
 # FaceScope usage
 
+## Alternative installs
+
+The [quickstart](../README.md#quickstart) installs from PyPI. To install from
+source instead, clone the `v0.2.0` tag and run `uv build` from the repository
+root. In the quickstart’s `uv pip install` command, replace `'facescope==0.2.0'`
+with the path to `dist/facescope-0.2.0-py3-none-any.whl`. You can also pass the
+path to a wheel or source distribution from the
+[GitHub release](https://github.com/pinkroosterai/FaceScope/releases/tag/v0.2.0).
+Follow the same model setup steps for all installation methods.
+
 ## Command-line conversion
 
-Follow the [installation and model setup](../README.md#install), then put the
+Follow the [installation and model setup](../README.md#quickstart), then put the
 virtual environment's `bin` directory on `PATH`. With FFmpeg and FFprobe on
 `PATH`, run:
 
@@ -81,7 +91,16 @@ verify that container tag with value `1`. The key must start with an ASCII
 letter and have at most 64 ASCII letters, digits or underscores. FaceScope
 adds no processed tag unless requested; input metadata is still copied.
 
+## What output verification checks
+
+FaceScope re-encodes the video and copies supported non-video streams. Default
+checks cover frame timing, crop alignment through decoded luma, and the payload
+and timing of copied streams. They do not repair existing A/V sync issues or
+judge whether the framing looks right.
+
 ## Reviewing a crop plan
+
+Saved plans contain source fingerprints and face-derived geometry.
 
 `shot.review()` reports evidence about the **applied** crop, including saved
 motion or composition. It is not an approval decision:
