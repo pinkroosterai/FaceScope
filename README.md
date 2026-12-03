@@ -10,28 +10,20 @@ pixels, and verifies the output before writing it to its final path.
 
 ## Fixed center crop vs. FaceScope
 
-https://github.com/user-attachments/assets/1a03e1df-6696-4799-b2c7-ff49b0c28453
+[![At 0:09, the fixed center crop cuts off Buster Keaton's face at the top. FaceScope keeps his face in frame.][demo-still]][demo-video]
 
-*8 seconds, no audio. The left panel shows the source and both crop outlines;
-the right panels show each output in sync with the source.*
+[Download the side-by-side video (MP4)][demo-video] · 10 seconds, no audio
 
-Both outputs use the same frames and the same 640 × 360 crop. In the first shot,
-the center crop cuts into the detected face box on all 96 frames. FaceScope moves
-that shot's crop up and keeps the full box in frame, without moving the crop
-during the shot. In the second shot, the subject is centered, so the two crops
-match. These are synthetic examples; the box measures what the detector sees, not
-the entire head. Neither crop can recover hair already cut off by the source.
+As Buster Keaton climbs onto the moving locomotive, the fixed center crop on
+the left cuts his face out of the frame. FaceScope shifts the crop up on the
+right and holds it there for the whole shot. Both sides use the same source
+frames and the same 640 × 360 crop size.
 
-<details>
-<summary>View the annotated still and download the demo</summary>
+Footage: [*The General* (1926), Buster Keaton and Clyde Bruckman](https://archive.org/details/The_General_Buster_Keaton),
+from the edition listed as public domain by the Internet Archive.
 
-![Upper-edge shot: the source shows two crop outlines. The fixed center crop cuts through the detected face box; the FaceScope crop retains it.](https://github.com/user-attachments/assets/b961e569-d6b7-4961-85e4-da7263c4f385)
-
-[MP4 download](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/center-vs-facescope.mp4) ·
-[Upper-edge still (PNG)](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/upper-edge-comparison.png) ·
-[Centered control still (PNG)](https://github.com/pinkroosterai/FaceScope/releases/download/demo-v1/centered-comparison.png)
-
-</details>
+[demo-video]: https://github.com/pinkroosterai/FaceScope/releases/download/demo-v2/center-vs-facescope-the-general.mp4
+[demo-still]: https://github.com/pinkroosterai/FaceScope/releases/download/demo-v2/preview.png
 
 ## Install
 
