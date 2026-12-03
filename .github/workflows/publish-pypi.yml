@@ -1,0 +1,43 @@
+name: Publish FaceScope 0.2.0 to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      wheel_sha256:
+        description: SHA-256 of the approved wheel
+        required: true
+        type: string
+      sdist_sha256:
+        description: SHA-256 of the approved source distribution
+        required: true
+        type: string
+
+concurrency: pypi-facescope-0.2.0
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Download and verify the approved release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
+          SDIST_SHA256: ${{ inputs.sdist_sha256 }}
+        run: |
+          [[ "$WHEEL_SHA256" =~ ^[0-9a-f]{64}$ && "$SDIST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          wheel=facescope-0.2.0-py3-none-any.whl
+          sdist=facescope-0.2.0.tar.gz
+          gh release download v0.2.0 --repo "$GITHUB_REPOSITORY" --dir release-dists \
+            --pattern "$wheel" --pattern "$sdist"
+          cd release-dists
+          printf '%s  %s\n' "$WHEEL_SHA256" "$wheel" "$SDIST_SHA256" "$sdist" \
+            | sha256sum --strict --check
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: release-dists/

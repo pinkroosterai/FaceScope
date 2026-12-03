@@ -39,16 +39,18 @@ You need [uv](https://docs.astral.sh/uv/), CPython 3.12–3.14, and `ffmpeg` and
 `ffprobe` on `PATH`. The tested baseline is Linux x86-64 with glibc and Ubuntu
 FFmpeg 6.1.1 with `libx264`.
 
-**1. Build and install from the repository root.**
+**1. Install FaceScope from [PyPI](https://pypi.org/project/facescope/0.2.0/).**
 
 ```bash
-uv build
 uv venv --python 3.12 .venv
-uv pip install --python .venv/bin/python dist/facescope-0.2.0-py3-none-any.whl
+uv pip install --python .venv/bin/python 'facescope==0.2.0'
 ```
 
-Already have a wheel or source distribution? Use its path in `uv pip install`
-and skip `uv build`.
+To install from source instead, clone the `v0.2.0` tag, run `uv build` from the
+repository root, and pass `dist/facescope-0.2.0-py3-none-any.whl` to `uv pip install`
+in place of `facescope==0.2.0`. You can also install a wheel or source distribution
+from the [GitHub Release](https://github.com/pinkroosterai/FaceScope/releases/tag/v0.2.0)
+the same way.
 
 **2. Download and verify the pinned YuNet weights.** The model is not bundled or
 fetched automatically.

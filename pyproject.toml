@@ -12,6 +12,10 @@ dependencies = [
     "scenedetect-headless>=0.7.3",
 ]
 
+[project.urls]
+Source = "https://github.com/pinkroosterai/FaceScope"
+Documentation = "https://github.com/pinkroosterai/FaceScope/blob/v0.2.0/docs/USAGE.md"
+
 [project.scripts]
 facescope = "facescope.cli:main"
 
