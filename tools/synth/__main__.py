@@ -1,17 +1,22 @@
-"""Command line: `uv run python -m tools.synth render|list`."""
+"""Command line: `uv run python -m tools.synth list|render|bench`."""
 
 from __future__ import annotations
 
 import argparse
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
+from tools.synth import bench
 from tools.synth.assets import load_assets
 from tools.synth.catalog import catalog
 from tools.synth.render import render_scene
 from tools.synth.validate import validate_clip
 
 DEFAULT_MODEL = Path("models/face_detection_yunet_2023mar.onnx")
+SCENE_SETS = {
+    "calibration": bench.SceneSet("calibration", catalog, Path("work/synth/v1")),
+}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -29,7 +34,22 @@ def main(argv: list[str] | None = None) -> int:
         "--validate", action="store_true", help="check faces with YuNet after render"
     )
     render.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    run = sub.add_parser(
+        "bench",
+        help="benchmark every contender on a scene set against truth",
+        description=bench.__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    run.add_argument("--set", choices=sorted(SCENE_SETS), default="calibration")
+    run.add_argument("--scene", action="append", default=[], help="scene id or prefix")
+    run.add_argument("--runs", type=Path, default=Path("work/bench"), help="parent of run folders")
+    run.add_argument("--name", help="run folder name (default: UTC time and set)")
+    run.add_argument("--jobs", type=int, default=1, help="tasks in parallel (timing gets noisier)")
+    run.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     args = parser.parse_args(argv)
+
+    if args.command == "bench":
+        return _bench(args)
 
     scenes = catalog()
     if args.command == "list":
@@ -58,6 +78,27 @@ def main(argv: list[str] | None = None) -> int:
             )
         print(line, flush=True)
     return 1 if failed else 0
+
+
+def _bench(args: argparse.Namespace) -> int:
+    scene_set = SCENE_SETS[args.set]
+    wanted: list[str] = args.scene
+    scenes = [
+        s for s in scene_set.scenes() if not wanted or any(s.id.startswith(w) for w in wanted)
+    ]
+    if not scenes:
+        print(f"no scene in set {scene_set.name} matches {wanted}", file=sys.stderr)
+        return 2
+    name = args.name or f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{scene_set.name}"
+    try:
+        status = bench.run_benchmark(
+            scene_set, scenes, args.runs / name, args.model, jobs=args.jobs
+        )
+    except bench.BenchError as exc:
+        print(f"benchmark refused: {exc}", file=sys.stderr)
+        return 2
+    print(f"run {args.runs / name}: {status}")
+    return 0 if status == bench.COMPLETE else 1
 
 
 if __name__ == "__main__":
