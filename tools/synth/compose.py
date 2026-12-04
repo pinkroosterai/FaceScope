@@ -261,12 +261,15 @@ def render_frame(
             _draw_shadow(canvas, sprite, affine)
 
     layers: list[_Layer | None] = []
-    for _, sprite, affine in placed:
+    for figure, sprite, affine in placed:
         warped = _warp_sprite(sprite, affine, width, height)
         if warped is None:
             layers.append(None)
             continue
         roi, x0, y0 = warped
+        brightness = figure.brightness.at(t)
+        if brightness != 1.0:
+            roi[:, :, :3] *= brightness
         rh, rw = roi.shape[:2]
         region = canvas[y0 : y0 + rh, x0 : x0 + rw]
         alpha = roi[:, :, 3]

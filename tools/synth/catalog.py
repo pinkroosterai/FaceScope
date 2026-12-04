@@ -427,6 +427,144 @@ def _anamorphic(scene: Scene, new_id: str, title: str) -> Scene:
     )
 
 
+# --- Hard scenes: chosen to expose known FaceScope weaknesses (baseline targets). ---
+
+
+def _h1() -> Scene:
+    h = 3.0
+    return Scene(
+        "h1-office-big-hair",
+        "Close-up with the face high and a lot of hair above the face box",
+        "Only the face box is protected: the most central feasible crop cuts the hair.",
+        (
+            Shot(
+                8.0,
+                Camera("office", blur=0.006),
+                (
+                    Figure(
+                        "woman",
+                        x=const(0.67),
+                        y=const(feet_for_eye(0.30, h)),
+                        height=const(h),
+                        rotation=keys((0, -1.0), (4, 1.0), (8, -1.0)),
+                        subject="woman",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _h2() -> Scene:
+    h = 1.4
+    return Scene(
+        "h2-canteen-crowd-outvotes",
+        "Diners' faces along the top, the subject's face near the bottom",
+        "Infeasible: persistent background faces outweigh the single subject.",
+        (
+            Shot(
+                8.0,
+                Camera("restaurant", center_y=const(0.63), view_height=const(0.5)),
+                (
+                    Figure(
+                        "woman",
+                        x=const(0.85),
+                        y=const(feet_for_eye(0.86, h)),
+                        height=const(h),
+                        rotation=keys((0, 1.0), (4, -1.0), (8, 1.0)),
+                        subject="woman",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _h3() -> Scene:
+    h = 1.8
+    sit, stand = feet_for_eye(0.75, h), feet_for_eye(0.15, h)
+    return Scene(
+        "h3-office-fast-stand",
+        "Rises fast from behind a desk, stands, then sits down again",
+        "Face moves ~0.6 of the frame in 0.4 s, far beyond the AUTO speed limit.",
+        (
+            Shot(
+                8.0,
+                Camera("office"),
+                (
+                    Figure(
+                        "man",
+                        x=const(0.7),
+                        y=keys((0, sit), (2.0, sit), (2.4, stand), (5.4, stand), (5.8, sit)),
+                        height=const(h),
+                        shadow=False,
+                        subject="man",
+                    ),
+                ),
+                occluders=(Occluder(0.0, 0.9, 4 / 3, 1.0, (0.86, 0.86, 0.84), 0.002),),
+            ),
+        ),
+    )
+
+
+def _h4() -> Scene:
+    return Scene(
+        "h4-dissolve-high-to-low",
+        "Cross-fade from a high close-up to a low close-up",
+        "A 0.5 s dissolve the cut detector may miss, merging two incompatible framings.",
+        (
+            Shot(
+                4.0,
+                Camera("party", blur=0.012),
+                (_still("woman", 0.7, 0.25, 3.0),),
+            ),
+            Shot(
+                4.0,
+                Camera("street", blur=0.012),
+                (_still("man", 0.62, 0.72, 2.6),),
+                dissolve_in=0.5,
+            ),
+        ),
+    )
+
+
+def _h5() -> Scene:
+    return Scene(
+        "h5-party-dim-tilted",
+        "Dimly lit subject leaning in sideways for three seconds below the guests",
+        "Detector blind spot (60 deg roll, 35% brightness, brief) plus persistent distractors.",
+        (
+            Shot(
+                8.0,
+                Camera("party"),
+                (
+                    Figure(
+                        "woman",
+                        x=keys(
+                            (0, 3.2),
+                            (2.48, 3.2),
+                            (2.52, 1.6),
+                            (5.48, 1.6),
+                            (5.52, 3.2),
+                            easing="linear",
+                        ),
+                        y=const(1.52),
+                        height=const(1.4),
+                        rotation=const(-60.0),
+                        brightness=const(0.35),
+                        shadow=False,
+                        subject="woman",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def hard_scenes() -> tuple[Scene, ...]:
+    return (_h1(), _h2(), _h3(), _h4(), _h5())
+
+
 def catalog() -> tuple[Scene, ...]:
     base = (_s01(), _s02(), _s03(), _s04(), _s05(), _s06(), _s07(), _s08(), _s09(), _s10(),
             _s11(), _s12(), _s13(), _s14())  # fmt: skip
@@ -436,4 +574,5 @@ def catalog() -> tuple[Scene, ...]:
         _anamorphic(
             base[6], "16-street-walk-to-camera-anamorphic", "Scene 07 with non-square pixels"
         ),
+        *hard_scenes(),
     )

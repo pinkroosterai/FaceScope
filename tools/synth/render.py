@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -170,7 +170,16 @@ def render_scene(
     total = sum(counts)
     sample = {round(i * (total - 1) / max(1, _CONTACT_FRAMES - 1)) for i in range(_CONTACT_FRAMES)}
 
+    def shot_frame(
+        index: int, t: float, frame_index: int
+    ) -> tuple[NDArray[np.uint8], list[FigureTruth]]:
+        return render_frame(
+            scene.shots[index], t, library, width, height,
+            seed=scene.seed * 1000 + index, frame_seed=frame_index,
+        )  # fmt: skip
+
     shots_json: list[dict[str, Any]] = []
+    transitions_json: list[dict[str, Any]] = []
     frames_json: list[dict[str, Any]] = []
     contact: list[tuple[int, NDArray[np.uint8], list[FigureTruth], tuple[float, float] | None]] = []
     subjects: dict[str, None] = {}
@@ -186,11 +195,31 @@ def render_scene(
                     "background": shot.camera.background,
                 }
             )
+            dissolve = 0
+            if shot_index > 0 and shot.dissolve_in > 0.0:
+                dissolve = min(count, round(shot.dissolve_in * scene.fps))
+                transitions_json.append(
+                    {
+                        "type": "dissolve",
+                        "start_frame": frame_index,
+                        "end_frame_exclusive": frame_index + dissolve,
+                        "from_shot": shot_index - 1,
+                        "to_shot": shot_index,
+                    }
+                )
             for i in range(count):
-                frame, truths = render_frame(
-                    shot, i / scene.fps, library, width, height,
-                    seed=scene.seed * 1000 + shot_index, frame_seed=frame_index,
-                )  # fmt: skip
+                frame, truths = shot_frame(shot_index, i / scene.fps, frame_index)
+                if i < dissolve:
+                    # Previous shot continues underneath; weights follow the cross-fade.
+                    a = (i + 1) / (dissolve + 1)
+                    prev_t = (counts[shot_index - 1] + i) / scene.fps
+                    prev, prev_truths = shot_frame(shot_index - 1, prev_t, frame_index)
+                    mixed = prev.astype(np.float32) * (1.0 - a) + frame.astype(np.float32) * a
+                    frame = np.clip(mixed + 0.5, 0, 255).astype(np.uint8)
+                    truths = [
+                        *(replace(p, face_visible=p.face_visible * (1.0 - a)) for p in prev_truths),
+                        *(replace(t, face_visible=t.face_visible * a) for t in truths),
+                    ]
                 crop = acceptable_crop_tops(truths, height, crop_h)
                 stored = frame
                 if raster.stored_width != width:
@@ -207,6 +236,7 @@ def render_scene(
                     {
                         "frame": frame_index,
                         "shot": shot_index,
+                        "transition": "dissolve" if i < dissolve else None,
                         "acceptable_crop_top": None if crop is None else [_r(crop[0]), _r(crop[1])],
                         "subjects": [_subject_json(t, raster.sar) for t in truths],
                     }
@@ -242,10 +272,15 @@ def render_scene(
                 "null when no such crop exists or no subject is visible"
             ),
             "background_faces": "faces in background images are not annotated (distractors)",
+            "transitions": (
+                "a dissolve starts the new shot; during it both shots' subjects are listed "
+                "with face_visible scaled by their opacity"
+            ),
         },
         "frame_count": total,
         "subjects": list(subjects),
         "shots": shots_json,
+        "transitions": transitions_json,
         "frames": frames_json,
     }
     truth_path = out_dir / "truth.json"

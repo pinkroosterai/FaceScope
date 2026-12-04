@@ -56,7 +56,8 @@ class Figure:
     Positions place the figure's feet point (bottom centre of its opaque area).
     With `attach="screen"` units are canvas heights (x runs 0..DAR); with
     `attach="world"` units are background heights, so the figure moves with the camera.
-    `height` is the full figure height in the same units.
+    `height` is the full figure height in the same units. `brightness` scales the
+    figure's colour (1 = as photographed) without touching the background.
     """
 
     sprite: str
@@ -70,6 +71,7 @@ class Figure:
     attach: Attach = "screen"
     shadow: bool = True
     subject: str = ""
+    brightness: Track = field(default_factory=lambda: const(1.0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,11 +105,15 @@ class Camera:
 
 @dataclass(frozen=True, slots=True)
 class Shot:
+    """One shot. `dissolve_in` cross-fades from the previous shot over its first seconds;
+    the previous shot keeps running underneath until the dissolve ends."""
+
     duration: float
     camera: Camera
     figures: tuple[Figure, ...] = ()
     occluders: tuple[Occluder, ...] = ()
     grain: float = 2.0
+    dissolve_in: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
