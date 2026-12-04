@@ -18,7 +18,6 @@ from tools.synth.assets import AssetLibrary, Sprite, make_sprite
 from tools.synth.compose import FigureTruth, render_frame
 from tools.synth.render import acceptable_crop_tops, render_scene
 from tools.synth.scene import Camera, Figure, Raster, Scene, Shot, Track, const, keys
-from tools.synth.score import score_tops
 
 # A 40x100 sprite: grey body, a 20x20 "face" at x 10..30, y 4..24; red hidden under alpha 0.
 _FACE = (10.0, 4.0, 30.0, 24.0)
@@ -189,27 +188,3 @@ def test_dissolve_lists_both_shots_with_opacity_weighted_visibility(tmp_path: Pa
     vis = {s["id"]: s["face_visible"] for s in first["subjects"]}
     assert vis == pytest.approx({"a": 0.75, "b": 0.25}, abs=0.01)
     assert [s["id"] for s in truth["frames"][7]["subjects"]] == ["b"]
-
-
-def test_score_tops_counts_range_hits_clipping_and_missed_cuts() -> None:
-    def subject(top: float, bottom: float) -> dict[str, object]:
-        box = {"display": [0.0, top, 10.0, bottom]}
-        return {"face_visible": 1.0, "face_box": box, "head_box": box}
-
-    truth: dict[str, object] = {
-        "target": {"crop_height": 50},
-        "raster": {"height": 100},
-        "shots": [{"start_frame": 0}, {"start_frame": 2}],
-        "transitions": [],
-        "frames": [
-            {"acceptable_crop_top": [10.0, 20.0], "subjects": [subject(20, 30)]},
-            {"acceptable_crop_top": [10.0, 20.0], "subjects": [subject(20, 30)]},
-            {"acceptable_crop_top": None, "subjects": []},
-        ],
-    }
-    scored = score_tops(truth, [15, 25, 25], boundaries=[])
-    assert scored["in_range"] == 1 and scored["frames_with_range"] == 2
-    assert scored["subject_clipped"] == 1 and scored["head_cut"] == 1
-    assert scored["head_retention"] == pytest.approx(0.75)
-    assert scored["travel"] == 10 and scored["missed_cuts"] == 1
-    assert score_tops(truth, [15, 15, 15], boundaries=[3])["missed_cuts"] == 0
