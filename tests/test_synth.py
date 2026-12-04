@@ -188,3 +188,24 @@ def test_dissolve_lists_both_shots_with_opacity_weighted_visibility(tmp_path: Pa
     vis = {s["id"]: s["face_visible"] for s in first["subjects"]}
     assert vis == pytest.approx({"a": 0.75, "b": 0.25}, abs=0.01)
     assert [s["id"] for s in truth["frames"][7]["subjects"]] == ["b"]
+
+
+def test_heldout_catalogue_is_separate_and_ids_are_unique() -> None:
+    from tools.synth.catalog import catalog
+    from tools.synth.heldout import heldout_catalog
+
+    calibration, heldout = catalog(), heldout_catalog()
+    ids = [s.id for s in (*calibration, *heldout)]
+    assert len(ids) == len(set(ids))
+    assert len(heldout) == 8 and all(s.id.startswith("x") for s in heldout)
+
+
+def test_calibration_catalogue_is_frozen() -> None:
+    # synth_v1 renders are the calibration baseline: any change to the catalogue would
+    # silently change every clip. Add scenes to a new catalogue instead.
+    import hashlib
+
+    from tools.synth.catalog import catalog
+
+    digest = hashlib.sha256(repr(catalog()).encode()).hexdigest()
+    assert digest == "d3d52b8b852ddc9a57bf0a5bb476771ceb4284492e1f293052585f96a42d525f"

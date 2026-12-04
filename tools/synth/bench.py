@@ -158,9 +158,7 @@ def run_benchmark(
     }
     _write_json(run_dir / "manifest.json", manifest)
     for scene_id in missing:
-        echo(
-            f"{scene_id}: not rendered; run: uv run python -m tools.synth render --scene {scene_id}"
-        )
+        echo(f"{scene_id}: not rendered; run: {_RENDER_HINT} {scene_id} --set {scene_set.name}")
 
     tasks: list[tuple[Scene, PlanConfig]] = [(s, c) for s in present for c in PlanConfig]
 

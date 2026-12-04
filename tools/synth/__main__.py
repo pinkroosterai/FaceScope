@@ -10,25 +10,29 @@ from pathlib import Path
 from tools.synth import bench, compare
 from tools.synth.assets import load_assets
 from tools.synth.catalog import catalog
+from tools.synth.heldout import heldout_catalog
 from tools.synth.render import render_scene
 from tools.synth.validate import validate_clip
 
 DEFAULT_MODEL = Path("models/face_detection_yunet_2023mar.onnx")
 SCENE_SETS = {
     "calibration": bench.SceneSet("calibration", catalog, Path("work/synth/v1")),
+    "heldout": bench.SceneSet("heldout", heldout_catalog, Path("work/synth/heldout-v1")),
 }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m tools.synth", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("list", help="list catalogue scenes")
+    listing = sub.add_parser("list", help="list catalogue scenes")
+    listing.add_argument("--set", choices=sorted(SCENE_SETS), default="calibration")
     render = sub.add_parser("render", help="render scenes to <out>/<scene id>/")
+    render.add_argument("--set", choices=sorted(SCENE_SETS), default="calibration")
     render.add_argument(
         "--scene", action="append", default=[], help="scene id or prefix (repeatable)"
     )
     render.add_argument("--assets", type=Path, default=Path("assets"))
-    render.add_argument("--out", type=Path, default=Path("work/synth/v1"))
+    render.add_argument("--out", type=Path, help="output folder (default: the set's folder)")
     render.add_argument("--preview", action="store_true", help="half raster, <= 2 s per shot")
     render.add_argument(
         "--validate", action="store_true", help="check faces with YuNet after render"
@@ -62,7 +66,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "compare":
         return _compare(args.before, args.after, args.out)
 
-    scenes = catalog()
+    scene_set = SCENE_SETS[args.set]
+    scenes = scene_set.scenes()
     if args.command == "list":
         for scene in scenes:
             print(f"{scene.id:32} {scene.title}")
@@ -76,7 +81,9 @@ def main(argv: list[str] | None = None) -> int:
     library = load_assets(args.assets)
     failed = 0
     for scene in selected:
-        result = render_scene(scene, library, args.out / scene.id, preview=args.preview)
+        result = render_scene(
+            scene, library, (args.out or scene_set.clips) / scene.id, preview=args.preview
+        )
         line = f"{scene.id}: {result.frame_count} frames -> {result.video}"
         if args.validate:
             report = validate_clip(result.video, result.truth, args.model)
