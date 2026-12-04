@@ -94,6 +94,24 @@ upper-face crop rather than the center crop, and unchanged audio payload and
 packet timing. Record the output separately from the library smoke. Do not
 count a skipped or network-enabled run as an offline pass.
 
+### Optional launcher from the checkout
+
+For developer runs with assets and installs already provisioned, the checkout
+launcher passes the selected interpreter and working directory to the same smoke
+scripts. Use absolute paths for `ENV` and `SMOKE_DIR`; asset paths are relative
+to `SMOKE_DIR` in this example.
+
+```bash
+uv run python -m tools.evaluate smoke-installed library \
+  --python "$ENV/bin/python" --cwd "$SMOKE_DIR" --portrait portrait.png --model yunet.onnx
+uv run python -m tools.evaluate smoke-installed cli \
+  --python "$ENV/bin/python" --cwd "$SMOKE_DIR" --portrait portrait.png --model yunet.onnx \
+  --command "$ENV/bin/facescope"
+```
+
+The launcher does not provision assets or disable networking. Use the independent
+outside-checkout procedure above for release evidence.
+
 ## Opt-in long-video benchmark
 
 Run this on Linux from the source checkout, only with approval for full-length
@@ -106,7 +124,7 @@ cut/face workload and note if it does not exercise moving crops. Use the same
 source, policy and software when comparing versions.
 
 ```bash
-uv run python tests/benchmark_long_video.py SOURCE.mkv \
+uv run python -m tools.evaluate benchmark-long SOURCE.mkv \
   models/face_detection_yunet_2023mar.onnx work/new-output.mkv auto FRAME_COUNT
 ```
 
