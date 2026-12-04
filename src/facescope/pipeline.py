@@ -56,7 +56,7 @@ from facescope.progress import ExecutionControl, ProgressEvent, ProgressStage
 from facescope.solver import solve_refined_candidate, solve_shot_candidate
 
 REFINEMENT_PROFILE_ID = "moving-composition-trial-v1"
-_SHOT_ANALYSIS_WINDOW = 3600
+SHOT_ANALYSIS_WINDOW = 3600
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +81,7 @@ def _apply_motion(
     for shot in static.shots:
         if check is not None:
             check()
-        if shot.end_frame_exclusive - shot.start_frame > _SHOT_ANALYSIS_WINDOW:
+        if shot.end_frame_exclusive - shot.start_frame > SHOT_ANALYSIS_WINDOW:
             shots.append(replace(shot, reason=CropReason.ANALYSIS_WINDOW_EXCEEDED))
             continue
         if not can_consider_motion(shot):
@@ -221,7 +221,7 @@ def plan_frames(
         tracking_config=tracking_config,
         expected_model_sha256=expected_model_sha256,
         control=control if progress is not None or cancel is not None else None,
-        analysis_window=_SHOT_ANALYSIS_WINDOW,
+        analysis_window=SHOT_ANALYSIS_WINDOW,
     )
     shots: list[ShotPlan] = []
     with closing(analyzed):
@@ -327,7 +327,7 @@ def plan_video(
         tracking_config=tracking_config,
         expected_model_sha256=expected_model_sha256,
         control=control if progress is not None or cancel is not None else None,
-        analysis_window=_SHOT_ANALYSIS_WINDOW,
+        analysis_window=SHOT_ANALYSIS_WINDOW,
     )
     with closing(analyzed):
         while True:

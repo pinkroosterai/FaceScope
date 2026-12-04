@@ -421,7 +421,7 @@ def test_long_shot_keeps_late_evidence_and_real_boundary(
             assert next(iter(frames_bgr)).shape == (64, 64, 3)
             return ((0, 10), (10, 12))
 
-    monkeypatch.setattr(pipeline, "_SHOT_ANALYSIS_WINDOW", 4)
+    monkeypatch.setattr(pipeline, "SHOT_ANALYSIS_WINDOW", 4)
     result = plan_video(
         source,
         face_detector=_MarkerFaceDetector((64, 64), drop_frames=set(range(8))),
