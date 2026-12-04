@@ -45,7 +45,8 @@ class PlanningPolicy(StrEnum):
     AUTO = "auto"
 
 
-STATIC_HEADROOM_PROFILE_ID = "static-headroom-v1"
+STATIC_HEADROOM_V1_PROFILE_ID = "static-headroom-v1"
+STATIC_HEADROOM_PROFILE_ID = "static-headroom-v2"
 
 
 class CompositionReason(StrEnum):
@@ -782,7 +783,10 @@ def validate_crop_plan(plan: CropPlan) -> None:
     if plan.composition_profile_id is not None:
         _validate_non_empty_token(plan.composition_profile_id, field="composition_profile_id")
 
-    headroom_enabled = plan.composition_profile_id == STATIC_HEADROOM_PROFILE_ID
+    headroom_enabled = plan.composition_profile_id in (
+        STATIC_HEADROOM_V1_PROFILE_ID,
+        STATIC_HEADROOM_PROFILE_ID,
+    )
     if headroom_enabled and plan.policy != PlanningPolicy.STATIC_ONLY:
         raise PlanValidationError("static headroom profile requires static-only planning")
 

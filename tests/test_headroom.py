@@ -10,6 +10,7 @@ from numpy import uint8
 from numpy.typing import NDArray
 
 from facescope import (
+    CompositionReason,
     CropPlan,
     CropReason,
     FaceObservation,
@@ -29,7 +30,11 @@ from facescope import (
     select_output_raster,
 )
 from facescope.headroom import refine_headroom_shot
-from facescope.plan import PLAN_SCHEMA_VERSION, STATIC_HEADROOM_PROFILE_ID
+from facescope.plan import (
+    PLAN_SCHEMA_VERSION,
+    STATIC_HEADROOM_PROFILE_ID,
+    STATIC_HEADROOM_V1_PROFILE_ID,
+)
 
 
 def _observed(top: F, bottom: F, track: int = 0) -> FaceObservation:
@@ -114,6 +119,64 @@ def test_grid_infeasibility_and_compromise() -> None:
     assert decision.selected_top == 10  # 1/71 lost, versus 1/59 at row 12
     assert decision.selected.eyes_out == 0
     assert decision.selected.worst_face_loss == F(1, 71)
+
+
+@pytest.mark.parametrize(
+    ("boxes", "eyes", "baseline", "unguarded"),
+    [
+        (((40, 120), (350, 435)), (60, 384), 40, 56),  # upper crop edge
+        (((45, 130), (360, 440)), (96, 420), 80, 64),  # lower crop edge
+    ],
+)
+def test_infeasible_compromise_does_not_add_edge_risk(
+    boxes: tuple[tuple[int, int], ...], eyes: tuple[int, ...], baseline: int, unguarded: int
+) -> None:
+    observations = tuple(_observed(F(top), F(bottom), i) for i, (top, bottom) in enumerate(boxes))
+    plan = _plan(observations, tuple(map(F, eyes)))
+    (decision,) = review_headroom(plan)
+    assert not decision.face_feasible
+    assert decision.selected_top == decision.baseline_top == baseline
+    assert decision.eye_edge_guard_applied
+    assert decision.selected.eyes_out == decision.selected.eyes_near_edge == 0
+    assert review_headroom(load_plan_json(dump_plan_json(plan))) == (decision,)
+    assert _plan(observations, tuple(map(F, eyes))) == plan
+
+    legacy = replace(
+        plan,
+        shots=(
+            replace(
+                plan.shots[0], composed_top=unguarded, composition_reason=CompositionReason.ADJUSTED
+            ),
+        ),
+        composition_profile_id=STATIC_HEADROOM_V1_PROFILE_ID,
+    )
+    (old,) = review_headroom(load_plan_json(dump_plan_json(legacy)))
+    assert old.selected_top == unguarded
+    assert old.selected.eyes_out == 0
+    assert old.selected.eyes_near_edge is None
+    assert not old.eye_edge_guard_applied
+    (edge,) = review_headroom(replace(legacy, composition_profile_id=STATIC_HEADROOM_PROFILE_ID))
+    assert edge.selected.eyes_near_edge == 1
+    assert edge.selected.worst_face_loss < decision.selected.worst_face_loss
+
+
+@pytest.mark.parametrize("eye", [F(80), None])
+def test_infeasible_compromise_keeps_gain_if_eye_is_clear_or_missing(eye: F | None) -> None:
+    (decision,) = review_headroom(
+        _plan((_observed(F(40), F(120)), _observed(F(350), F(435), 1)), (eye, F(384)))
+    )
+    assert decision.selected_top == 56 != decision.baseline_top
+    assert decision.selected.eyes_out == decision.selected.eyes_near_edge == 0
+    assert not decision.eye_edge_guard_applied
+
+
+def test_edge_guard_cannot_sacrifice_an_observed_eye_for_uncertainty() -> None:
+    (decision,) = review_headroom(
+        _plan((_observed(F(45), F(126)), _observed(F(350), F(433), 1)), (F(62), F(414)))
+    )
+    assert decision.baseline.eyes_out == 1 and decision.selected.eyes_out == 0
+    assert decision.selected.eyes_near_edge == 2
+    assert not decision.eye_edge_guard_applied
 
 
 @pytest.mark.parametrize("kwargs", [{"policy": PlanningPolicy.AUTO}, {"composition": True}])
