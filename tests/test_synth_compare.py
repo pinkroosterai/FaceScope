@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from tools.evaluate.__main__ import main as evaluate_main
 from tools.synth import compare
 from tools.synth.__main__ import main
 from tools.synth.bench import COMPLETE, INCOMPLETE, RUN_SCHEMA
@@ -175,14 +176,20 @@ def test_a_folder_without_manifest_is_refused(tmp_path: Path) -> None:
         compare.compare_runs(_run(tmp_path, "a"), tmp_path)
 
 
-def test_cli_exit_codes_and_report_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+@pytest.mark.parametrize("canonical", [False, True])
+def test_cli_exit_codes_and_report_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], canonical: bool
+) -> None:
+    def run(args: list[str]) -> int:
+        return evaluate_main(["synth", *args]) if canonical else main(args)
+
     before = _run(tmp_path, "before")
     after = _run(
         tmp_path, "after", results={"s2": {"static": _metrics(head_cut=9), "auto": _metrics()}}
     )
-    assert main(["compare", str(before), str(before)]) == 0
+    assert run(["compare", str(before), str(before)]) == 0
     out = tmp_path / "report.md"
-    assert main(["compare", str(before), str(after), "--out", str(out)]) == 1
+    assert run(["compare", str(before), str(after), "--out", str(out)]) == 1
     assert "| s2 | static | head_cut | 3 | 9 |" in out.read_text("utf-8")
-    assert main(["compare", str(before), str(tmp_path)]) == 2
+    assert run(["compare", str(before), str(tmp_path)]) == 2
     capsys.readouterr()
