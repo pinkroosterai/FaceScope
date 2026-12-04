@@ -26,18 +26,22 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/facescope"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/assets"]
+
 [tool.hatch.build.targets.sdist.force-include]
 "docs/RELEASE_CHECKS.md" = "docs/RELEASE_CHECKS.md"
 "docs/USAGE.md" = "docs/USAGE.md"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 addopts = "-q"
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["src", "tests"]
+src = [".", "src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "RUF"]
@@ -45,7 +49,7 @@ select = ["E", "F", "I", "B", "UP", "RUF"]
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "strict"
-include = ["src", "tests"]
+include = ["src", "tests", "tools"]
 
 [dependency-groups]
 dev = [

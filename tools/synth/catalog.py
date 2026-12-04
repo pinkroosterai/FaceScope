@@ -1,0 +1,434 @@
+"""The `synth_v1` scene catalogue.
+
+Screen units: canvas height = 1, width = 4/3. A full-width 16:9 crop keeps 0.75 of the
+height, so the scenes are built around vertical framing problems.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+from tools.synth.scene import (
+    PAL_ANAMORPHIC,
+    Camera,
+    Figure,
+    Occluder,
+    Scene,
+    Shot,
+    Track,
+    const,
+    keys,
+)
+
+# Eye line as a fraction of figure height from the top (both sprites, see assets/index.md).
+EYE_FRACTION = 0.083
+_BOB = 0.012
+
+
+def feet_for_eye(eye_y: float, height: float) -> float:
+    """Feet y that puts the eye line at `eye_y` for a figure of `height` (same units)."""
+    return eye_y + height * (1.0 - EYE_FRACTION)
+
+
+def _zoo() -> Camera:
+    """Zoo window kept below the game logo (see assets/index.md)."""
+    return Camera("zoo", center_y=const(0.6), view_height=const(0.85))
+
+
+def _street(center_x: Track | None = None) -> Camera:
+    """Street window kept left of the burned-in website UI (see assets/index.md)."""
+    return Camera(
+        "street",
+        center_x=center_x or const(0.42),
+        center_y=const(0.62),
+        view_height=const(0.75),
+    )
+
+
+def _still(sprite: str, x: float, eye_y: float, height: float, *, mirror: bool = False) -> Figure:
+    return Figure(
+        sprite,
+        x=const(x),
+        y=const(feet_for_eye(eye_y, height)),
+        height=const(height),
+        mirror=mirror,
+        subject=sprite,
+    )
+
+
+def _s01() -> Scene:
+    return Scene(
+        "01-office-single-still",
+        "Office, one person centred, still",
+        "Control: a single static subject on a clean background.",
+        (Shot(8.0, Camera("office"), (_still("woman", 2 / 3, 0.42, 1.6),)),),
+    )
+
+
+def _s02() -> Scene:
+    return Scene(
+        "02-office-high-face",
+        "Office, face very high in frame",
+        "Headroom: only crops pinned near the top keep the head whole.",
+        (
+            Shot(
+                8.0,
+                Camera("office"),
+                (
+                    Figure(
+                        "man",
+                        x=const(0.62),
+                        y=const(feet_for_eye(0.15, 1.8)),
+                        height=const(1.8),
+                        rotation=keys((0, -1.0), (4, 1.0), (8, -1.0)),
+                        subject="man",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _s03() -> Scene:
+    return Scene(
+        "03-office-extreme-closeup",
+        "Office, extreme close-up with the head cut off by the source frame",
+        "Source-clipped face: the head top is already outside the 4:3 frame.",
+        (
+            Shot(
+                8.0,
+                Camera("office", blur=0.012),
+                (
+                    Figure(
+                        "woman",
+                        x=const(0.68),
+                        y=keys((0, feet_for_eye(0.24, 4.0)), (8, feet_for_eye(0.22, 4.8))),
+                        height=keys((0, 4.0), (8, 4.8)),
+                        subject="woman",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _s04_shot() -> Shot:
+    return Shot(
+        8.0,
+        _zoo(),
+        (
+            _still("man", 0.95, 0.137, 0.45, mirror=True),
+            Figure(
+                "woman",
+                x=const(0.45),
+                y=const(feet_for_eye(0.84, 1.5)),
+                height=const(1.5),
+                rotation=keys((0, -1.5), (4, 1.5), (8, -1.5)),
+                subject="woman",
+            ),
+        ),
+    )
+
+
+def _s04() -> Scene:
+    return Scene(
+        "04-zoo-two-heights",
+        "Small man high in the frame, woman's face low in the foreground",
+        "Infeasible: no 16:9 crop keeps both heads; the planner must choose.",
+        (_s04_shot(),),
+    )
+
+
+def _s05() -> Scene:
+    h = 1.5
+    return Scene(
+        "05-office-stand-up",
+        "Person rises from behind a desk",
+        "Smooth vertical move of the face within one shot.",
+        (
+            Shot(
+                8.0,
+                Camera("office"),
+                (
+                    Figure(
+                        "man",
+                        x=const(0.7),
+                        y=keys(
+                            (0, feet_for_eye(0.56, h)),
+                            (3, feet_for_eye(0.56, h)),
+                            (4.2, feet_for_eye(0.2, h)),
+                        ),
+                        height=const(h),
+                        shadow=False,
+                        subject="man",
+                    ),
+                ),
+                occluders=(Occluder(0.0, 0.8, 4 / 3, 1.0, (0.86, 0.86, 0.84), 0.002),),
+            ),
+        ),
+    )
+
+
+def _s06() -> Scene:
+    return Scene(
+        "06-zoo-stair-climb",
+        "Climbing diagonally up and away from the camera",
+        "Steady upward travel with a step bob while the figure shrinks.",
+        (
+            Shot(
+                8.0,
+                _zoo(),
+                (
+                    Figure(
+                        "woman",
+                        x=keys((0, 0.35), (8, 0.95), easing="linear"),
+                        y=keys((0, 1.12), (8, 0.68), easing="linear"),
+                        height=keys((0, 0.95), (8, 0.6), easing="linear"),
+                        bob_amplitude=_BOB,
+                        bob_rate=1.8,
+                        subject="woman",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _s07_shot() -> Shot:
+    return Shot(
+        8.0,
+        _street(),
+        (
+            Figure(
+                "man",
+                x=keys((0, 0.55), (7.5, 0.7), easing="linear"),
+                y=keys((0, 0.66), (7.5, feet_for_eye(0.3, 2.2))),
+                height=keys((0, 0.35), (7.5, 2.2)),
+                bob_amplitude=_BOB,
+                bob_rate=1.8,
+                subject="man",
+            ),
+        ),
+    )
+
+
+def _s07() -> Scene:
+    return Scene(
+        "07-street-walk-to-camera",
+        "Walking towards the camera from far to close-up",
+        "Scale change with a face that rises in frame as it grows.",
+        (_s07_shot(),),
+    )
+
+
+def _s08() -> Scene:
+    return Scene(
+        "08-restaurant-tilt-down",
+        "Camera tilts down from the ceiling to two diners standing",
+        "Camera-driven vertical motion: subjects are fixed in the world.",
+        (
+            Shot(
+                8.0,
+                Camera(
+                    "restaurant",
+                    center_y=keys((0, 0.3), (1, 0.3), (6.5, 0.62)),
+                    view_height=const(0.55),
+                ),
+                (
+                    Figure(
+                        "woman",
+                        x=const(0.85),
+                        y=const(0.97),
+                        height=const(0.5),
+                        attach="world",
+                        subject="woman",
+                    ),
+                    Figure(
+                        "man",
+                        x=const(1.15),
+                        y=const(0.99),
+                        height=const(0.52),
+                        attach="world",
+                        mirror=True,
+                        subject="man",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _s09() -> Scene:
+    def cu(sprite: str, bg: str, eye: float, height: float, *, mirror: bool = False) -> Shot:
+        return Shot(
+            2.0,
+            Camera(bg, blur=0.012),
+            (_still(sprite, 0.62 if mirror else 0.72, eye, height, mirror=mirror),),
+        )
+
+    return Scene(
+        "09-cuts-shot-reverse-shot",
+        "Alternating close-ups with cuts and background swaps",
+        "Cut detection and a fresh crop decision after every cut.",
+        (
+            cu("man", "restaurant", 0.33, 3.2),
+            cu("woman", "party", 0.47, 3.0, mirror=True),
+            cu("man", "restaurant", 0.28, 3.4),
+            cu("woman", "office", 0.25, 1.6, mirror=True),
+        ),
+    )
+
+
+def _s10() -> Scene:
+    return Scene(
+        "10-party-background-faces",
+        "Subject low in the frame below a row of laughing party guests",
+        "Background faces of similar size sit above the composited subject.",
+        (
+            Shot(
+                8.0,
+                Camera("party"),
+                (
+                    Figure(
+                        "woman",
+                        x=const(0.8),
+                        y=const(feet_for_eye(0.72, 1.3)),
+                        height=const(1.3),
+                        rotation=keys((0, 1.0), (4, -1.0), (8, 1.0)),
+                        subject="woman",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _s11() -> Scene:
+    return Scene(
+        "11-restaurant-crowd-two",
+        "Two people among many diners, one walking across",
+        "Many mid-size background faces around two moving subjects.",
+        (
+            Shot(
+                8.0,
+                Camera("restaurant", center_y=const(0.55), view_height=const(0.8)),
+                (
+                    _still("man", 0.38, 0.35, 1.2),
+                    Figure(
+                        "woman",
+                        x=keys((0, 1.2), (8, 0.8), easing="linear"),
+                        y=const(feet_for_eye(0.5, 1.0)),
+                        height=const(1.0),
+                        mirror=True,
+                        bob_amplitude=_BOB,
+                        bob_rate=1.8,
+                        subject="woman",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _s12() -> Scene:
+    return Scene(
+        "12-street-tiny-faces",
+        "Medium shot on a busy crossing with a slow pan",
+        "Tiny distant faces must not steer the crop.",
+        (
+            Shot(
+                8.0,
+                _street(keys((0, 0.38), (8, 0.44))),
+                (_still("woman", 0.62, 0.4, 1.4),),
+            ),
+        ),
+    )
+
+
+def _s13() -> Scene:
+    h = 1.5
+    return Scene(
+        "13-office-exit-reenter",
+        "Person walks out of frame and comes back from the other side",
+        "No visible subject for a while: fallback and recovery.",
+        (
+            Shot(
+                8.0,
+                Camera("office"),
+                (
+                    Figure(
+                        "man",
+                        x=keys(
+                            (0, 0.67),
+                            (1, 0.67),
+                            (3.5, 1.9),
+                            (4.0, 1.9),
+                            (4.04, -0.6),
+                            (5.0, -0.6),
+                            (7.5, 0.6),
+                            easing="linear",
+                        ),
+                        y=const(feet_for_eye(0.33, h)),
+                        height=const(h),
+                        bob_amplitude=_BOB,
+                        bob_rate=1.8,
+                        subject="man",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
+def _s14() -> Scene:
+    def member(
+        sprite: str, x0: float, x1: float, feet: float, h: float, *, mirror: bool, sid: str
+    ) -> Figure:
+        return Figure(
+            sprite,
+            x=keys((0, x0), (8, x1)),
+            y=const(feet),
+            height=const(h),
+            mirror=mirror,
+            subject=sid,
+        )
+
+    return Scene(
+        "14-zoo-group-of-four",
+        "Four people (mirrored copies) at staggered depths",
+        "Multiple subjects whose faces span most of the frame height.",
+        (
+            Shot(
+                8.0,
+                _zoo(),
+                (
+                    member("woman", 0.95, 1.0, 0.62, 0.45, mirror=True, sid="woman-back"),
+                    member("man", 0.55, 0.6, 0.8, 0.6, mirror=True, sid="man-mid"),
+                    member("woman", 0.25, 0.3, 0.95, 0.7, mirror=False, sid="woman-mid"),
+                    member("man", 1.12, 1.05, 1.12, 0.85, mirror=False, sid="man-front"),
+                ),
+            ),
+        ),
+    )
+
+
+def _anamorphic(scene: Scene, new_id: str, title: str) -> Scene:
+    return replace(
+        scene,
+        id=new_id,
+        title=title,
+        challenge=scene.challenge + " Stored as 720x576 with SAR 16:15 (non-square pixels).",
+        raster=PAL_ANAMORPHIC,
+    )
+
+
+def catalog() -> tuple[Scene, ...]:
+    base = (_s01(), _s02(), _s03(), _s04(), _s05(), _s06(), _s07(), _s08(), _s09(), _s10(),
+            _s11(), _s12(), _s13(), _s14())  # fmt: skip
+    return (
+        *base,
+        _anamorphic(base[3], "15-zoo-two-heights-anamorphic", "Scene 04 with non-square pixels"),
+        _anamorphic(
+            base[6], "16-street-walk-to-camera-anamorphic", "Scene 07 with non-square pixels"
+        ),
+    )
