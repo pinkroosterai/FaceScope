@@ -1,4 +1,4 @@
-"""Command line: `uv run python -m tools.synth list|render|bench`."""
+"""Command line: `uv run python -m tools.synth list|render|bench|compare`."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from tools.synth import bench
+from tools.synth import bench, compare
 from tools.synth.assets import load_assets
 from tools.synth.catalog import catalog
 from tools.synth.render import render_scene
@@ -46,10 +46,21 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--name", help="run folder name (default: UTC time and set)")
     run.add_argument("--jobs", type=int, default=1, help="tasks in parallel (timing gets noisier)")
     run.add_argument("--model", type=Path, default=DEFAULT_MODEL)
+    diff = sub.add_parser(
+        "compare",
+        help="compare two complete runs and flag regressions",
+        description=compare.__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    diff.add_argument("before", type=Path, help="earlier run folder (e.g. the baseline)")
+    diff.add_argument("after", type=Path, help="later run folder")
+    diff.add_argument("--out", type=Path, help="also write the Markdown report here")
     args = parser.parse_args(argv)
 
     if args.command == "bench":
         return _bench(args)
+    if args.command == "compare":
+        return _compare(args.before, args.after, args.out)
 
     scenes = catalog()
     if args.command == "list":
@@ -99,6 +110,19 @@ def _bench(args: argparse.Namespace) -> int:
         return 2
     print(f"run {args.runs / name}: {status}")
     return 0 if status == bench.COMPLETE else 1
+
+
+def _compare(before: Path, after: Path, out: Path | None) -> int:
+    try:
+        changes = compare.compare_runs(before, after)
+    except compare.CompareError as exc:
+        print(f"comparison refused: {exc}", file=sys.stderr)
+        return 2
+    text = compare.report(before, after, changes)
+    print(text)
+    if out is not None:
+        out.write_text(text, encoding="utf-8")
+    return 1 if any(c.regression for c in changes) else 0
 
 
 if __name__ == "__main__":
