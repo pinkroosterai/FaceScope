@@ -31,16 +31,21 @@ def feet_for_eye(eye_y: float, height: float) -> float:
 
 
 def _zoo() -> Camera:
-    """Zoo window kept below the game logo (see assets/index.md)."""
+    """Paved plaza in front of the zoo queue (queue faces near 0.4 of the canvas)."""
     return Camera("zoo", center_y=const(0.6), view_height=const(0.85))
 
 
+def _zoo_low() -> Camera:
+    """Camera aimed low at the plaza: the queue stands along the top of the frame."""
+    return Camera("zoo", center_y=const(0.75), view_height=const(0.5))
+
+
 def _street(center_x: Track | None = None) -> Camera:
-    """Street window kept left of the burned-in website UI (see assets/index.md)."""
+    """Crossing with the waiting crowd (tiny faces) at about 0.7 of the canvas."""
     return Camera(
         "street",
         center_x=center_x or const(0.42),
-        center_y=const(0.62),
+        center_y=const(0.55),
         view_height=const(0.75),
     )
 
@@ -115,9 +120,9 @@ def _s03() -> Scene:
 def _s04_shot() -> Shot:
     return Shot(
         8.0,
-        _zoo(),
+        _zoo_low(),
         (
-            _still("man", 0.95, 0.137, 0.45, mirror=True),
+            _still("man", 0.95, 0.055, 0.3, mirror=True),
             Figure(
                 "woman",
                 x=const(0.45),
@@ -133,7 +138,7 @@ def _s04_shot() -> Shot:
 def _s04() -> Scene:
     return Scene(
         "04-zoo-two-heights",
-        "Small man high in the frame, woman's face low in the foreground",
+        "Man in the zoo queue at the top of the frame, woman's face low in the foreground",
         "Infeasible: no 16:9 crop keeps both heads; the planner must choose.",
         (_s04_shot(),),
     )
@@ -171,9 +176,9 @@ def _s05() -> Scene:
 
 def _s06() -> Scene:
     return Scene(
-        "06-zoo-stair-climb",
-        "Climbing diagonally up and away from the camera",
-        "Steady upward travel with a step bob while the figure shrinks.",
+        "06-zoo-walk-away",
+        "Walking diagonally up the frame and away from the camera",
+        "Steady upward travel of the face with a step bob while the figure shrinks.",
         (
             Shot(
                 8.0,
@@ -202,8 +207,8 @@ def _s07_shot() -> Shot:
             Figure(
                 "man",
                 x=keys((0, 0.55), (7.5, 0.7), easing="linear"),
-                y=keys((0, 0.66), (7.5, feet_for_eye(0.3, 2.2))),
-                height=keys((0, 0.35), (7.5, 2.2)),
+                y=keys((0, 0.92), (7.5, feet_for_eye(0.3, 2.2))),
+                height=keys((0, 0.3), (7.5, 2.2)),
                 bob_amplitude=_BOB,
                 bob_rate=1.8,
                 subject="man",
@@ -237,7 +242,7 @@ def _s08() -> Scene:
                 (
                     Figure(
                         "woman",
-                        x=const(0.85),
+                        x=const(0.5),
                         y=const(0.97),
                         height=const(0.5),
                         attach="world",
@@ -245,7 +250,7 @@ def _s08() -> Scene:
                     ),
                     Figure(
                         "man",
-                        x=const(1.15),
+                        x=const(0.82),
                         y=const(0.99),
                         height=const(0.52),
                         attach="world",
@@ -402,8 +407,8 @@ def _s14() -> Scene:
                 8.0,
                 _zoo(),
                 (
-                    member("woman", 0.95, 1.0, 0.62, 0.45, mirror=True, sid="woman-back"),
-                    member("man", 0.55, 0.6, 0.8, 0.6, mirror=True, sid="man-mid"),
+                    member("woman", 0.95, 1.0, 0.64, 0.3, mirror=True, sid="woman-back"),
+                    member("man", 0.55, 0.6, 0.78, 0.5, mirror=True, sid="man-mid"),
                     member("woman", 0.25, 0.3, 0.95, 0.7, mirror=False, sid="woman-mid"),
                     member("man", 1.12, 1.05, 1.12, 0.85, mirror=False, sid="man-front"),
                 ),

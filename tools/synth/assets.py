@@ -52,12 +52,13 @@ _SPRITES: dict[str, tuple[str, Box, tuple[Point, Point]]] = {
     "woman": ("person_woman.png", (452, 73, 570, 238), ((482, 139), (535, 134))),
     "man": ("person_man.png", (436, 62, 561, 245), ((470, 135), (530, 132))),
 }
+# Openly licensed Wikimedia Commons photos; sources and licences are in assets/index.md.
 _BACKGROUNDS: dict[str, str] = {
-    "office": "office.jpeg",
-    "party": "party.webp",
-    "restaurant": "restaurant.jpg",
-    "street": "street.png",
-    "zoo": "zoo.webp",
+    "office": "bg_office_coworking.jpg",
+    "party": "bg_party_rooftop.jpg",
+    "restaurant": "bg_restaurant_canteen.jpg",
+    "street": "bg_street_shibuya.jpg",
+    "zoo": "bg_zoo_bristol.jpg",
 }
 
 

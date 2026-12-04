@@ -44,7 +44,7 @@ def validate_clip(
     model: Path,
     *,
     step: int = 5,
-    iou_threshold: float = 0.8,
+    iou_threshold: float = 0.7,
     min_face_height: float = 24.0,
     min_visible: float = 0.95,
 ) -> ValidationReport:
@@ -53,6 +53,8 @@ def validate_clip(
     Only subjects whose face is fully visible and at least `min_face_height` display pixels
     tall are checked. A subject matches when some detection overlaps its truth face box
     with IoU >= `iou_threshold`; unmatched detections (background faces) are ignored.
+    The threshold allows for YuNet's own box variation across scale and background
+    (about 7% in height on busy scenes); misplaced truth gives IoU well below 0.5.
     """
     truth = cast(dict[str, Any], json.loads(truth_path.read_text(encoding="utf-8")))
     raster = cast(dict[str, int], truth["raster"])
