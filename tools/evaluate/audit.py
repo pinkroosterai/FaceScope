@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -19,24 +20,40 @@ from facescope.plan import (
     dump_plan_json,
     load_plan_json,
 )
+from tools.evaluate.export import MAX_PREVIEWS, Artifact, export_media
 from tools.evaluate.report import SCHEMA, write_manifest, write_reports
 from tools.evaluate.scoring import MATERIAL, score_shots
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _dar(value: str) -> Fraction:
+    try:
+        return Fraction(value)
+    except (ValueError, ZeroDivisionError) as exc:
+        raise argparse.ArgumentTypeError("expected a ratio such as 16/9") from exc
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("source", type=Path, help="one supported source video")
     parser.add_argument("--out", type=Path, required=True, help="fresh run directory under work/")
+    parser.add_argument(
+        "--extract-shots", action="store_true", help="export every shot as silent, lossless video"
+    )
+    parser.add_argument(
+        "--preview-limit",
+        type=int,
+        default=0,
+        metavar="N",
+        help=f"export up to N silent A/B clips across the queues (0 to {MAX_PREVIEWS})",
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--model", type=Path, help="local pinned YuNet weights for a fresh plan")
     mode.add_argument("--plan", type=Path, help="reuse a saved plan bound to this exact source")
     parser.add_argument(
         "--policy", choices=[p.value for p in PlanningPolicy], help="crop policy (with --model)"
     )
-    parser.add_argument(
-        "--target-dar", type=Fraction, help="target ratio, e.g. 16/9 (with --model)"
-    )
+    parser.add_argument("--target-dar", type=_dar, help="target ratio, e.g. 16/9 (with --model)")
     parser.add_argument(
         "--composition", action="store_true", help="enable composition (with --model)"
     )
@@ -75,6 +92,8 @@ def run_command(args: argparse.Namespace) -> int:
         out = _output_path(args.out)
         if out.exists():
             raise ValueError(f"Run directory already exists: {out}")
+        if not 0 <= args.preview_limit <= MAX_PREVIEWS:
+            raise ValueError(f"--preview-limit must be between 0 and {MAX_PREVIEWS}")
         source = args.source.resolve()
         model: dict[str, object] | None = None
         window: int | None = None
@@ -131,10 +150,38 @@ def run_command(args: argparse.Namespace) -> int:
             "shot_count": len(scores),
             "reports": {"csv": "shots.csv", "markdown": "report.md"},
         }
+        manifest["exports"] = {"all_shots": args.extract_shots, "preview_limit": args.preview_limit}
         write_manifest(out, manifest)
-        write_reports(out, scores, source_name=source.name)
-        manifest["status"] = "complete"
+        artifacts: list[Artifact] = []
+        failure: str | None = None
+        try:
+            if args.extract_shots or args.preview_limit:
+                export_media(
+                    out,
+                    inspected,
+                    plan,
+                    scores,
+                    all_shots=args.extract_shots,
+                    preview_limit=args.preview_limit,
+                    artifacts=artifacts,
+                )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            failure = str(exc)
+        manifest["artifacts"] = [asdict(artifact) for artifact in artifacts]
+        manifest["export_error"] = failure
+        write_reports(
+            out,
+            scores,
+            source_name=source.name,
+            artifacts=artifacts,
+            export_requested=bool(args.extract_shots or args.preview_limit),
+            failure=failure,
+        )
+        if failure is None:
+            manifest["status"] = "complete"
         write_manifest(out, manifest)
+        if failure is not None:
+            raise ValueError(f"Export incomplete: {failure}\nReport: {out / 'report.md'}")
     except (FaceScopeError, OSError, ValueError) as exc:
         print(f"Audit failed: {exc}", file=sys.stderr)
         return 1

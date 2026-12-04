@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 
+from tools.evaluate.export import Artifact
 from tools.evaluate.scoring import MATERIAL, QUEUES, Counts, Queue, ShotScore, ranked
 
 SCHEMA = "facescope-shot-audit/1"
@@ -52,7 +53,16 @@ def _cells(shot: ShotScore) -> dict[str, str | int]:
     }
 
 
-def write_reports(out: Path, scores: Sequence[ShotScore], *, source_name: str) -> None:
+def write_reports(
+    out: Path,
+    scores: Sequence[ShotScore],
+    *,
+    source_name: str,
+    artifacts: Sequence[Artifact],
+    export_requested: bool,
+    failure: str | None,
+) -> None:
+    media = {(a.shot, a.kind): a.path for a in artifacts}
     total = sum_counts(scores)
     queues: list[tuple[Queue, str, list[ShotScore]]] = [
         (queue, title, ranked(scores, queue)) for queue, title in QUEUES
@@ -62,7 +72,12 @@ def write_reports(out: Path, scores: Sequence[ShotScore], *, source_name: str) -
         for queue, _, order in queues
     }
     rows = [
-        {**_cells(shot), **{f"rank_{q}": order.get(shot.number, "") for q, order in ranks.items()}}
+        {
+            **_cells(shot),
+            **{f"rank_{q}": order.get(shot.number, "") for q, order in ranks.items()},
+            "source_clip": media.get((shot.number, "source"), ""),
+            "review_clip": media.get((shot.number, "review"), ""),
+        }
         for shot in scores
     ]
     with (out / "shots.csv").open("w", encoding="utf-8", newline="") as file:
@@ -114,6 +129,27 @@ def write_reports(out: Path, scores: Sequence[ShotScore], *, source_name: str) -
                 f"{count}/{shot.counts.observations} | {_percent(shot.counts.percent(count))} | "
                 f"{shot.support} | {shot.sampling} |"
             )
+    if export_requested:
+        lines.extend(["", "## Media exports", ""])
+        if failure is not None:
+            lines.extend(
+                [
+                    "**Incomplete.** Only verified files are indexed below and in `shots.csv`.",
+                    "See the `export_error` field in [manifest.json](manifest.json).",
+                    "",
+                ]
+            )
+        lines.append(
+            "Video only. Comparison clips show center on the left and FaceScope on the right. "
+            "Clip PTS start at zero; source bounds are in `shots.csv`."
+        )
+        lines.append(
+            f"Verified source clips: {sum(a.kind == 'source' for a in artifacts)}. "
+            f"Verified reviews: {sum(a.kind == 'review' for a in artifacts)}."
+        )
+        lines.extend(
+            f"- Shot {a.shot}: [comparison]({a.path})" for a in artifacts if a.kind == "review"
+        )
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
