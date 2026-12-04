@@ -45,6 +45,9 @@ class PlanningPolicy(StrEnum):
     AUTO = "auto"
 
 
+STATIC_HEADROOM_PROFILE_ID = "static-headroom-v1"
+
+
 class CompositionReason(StrEnum):
     """Outcome of comparing composition against the Phase 2 result."""
 
@@ -558,6 +561,7 @@ def _validate_shot(
     crop_height: int,
     policy: PlanningPolicy,
     composition_enabled: bool,
+    headroom_enabled: bool,
     refinement_enabled: bool,
 ) -> int:
     prefix = f"shots[{index}]"
@@ -689,7 +693,9 @@ def _validate_shot(
                 f"{reg_prefix}.confidence must be <= 1, got {encode_rational(conf)}"
             )
 
-    if composition_enabled and not dynamic and not overridden:
+    if headroom_enabled and reason == CompositionReason.NO_USABLE_EYES:
+        raise PlanValidationError(f"{prefix}.composition_reason does not apply to static headroom")
+    if composition_enabled and not headroom_enabled and not dynamic and not overridden:
         if has_eyes == (reason == CompositionReason.NO_USABLE_EYES):
             raise PlanValidationError(f"{prefix}.composition_reason and eye evidence disagree")
 
@@ -776,6 +782,10 @@ def validate_crop_plan(plan: CropPlan) -> None:
     if plan.composition_profile_id is not None:
         _validate_non_empty_token(plan.composition_profile_id, field="composition_profile_id")
 
+    headroom_enabled = plan.composition_profile_id == STATIC_HEADROOM_PROFILE_ID
+    if headroom_enabled and plan.policy != PlanningPolicy.STATIC_ONLY:
+        raise PlanValidationError("static headroom profile requires static-only planning")
+
     if plan.refinement_profile_id is not None:
         _validate_non_empty_token(plan.refinement_profile_id, field="refinement_profile_id")
         if plan.policy != PlanningPolicy.AUTO:
@@ -792,6 +802,7 @@ def validate_crop_plan(plan: CropPlan) -> None:
             crop_height=crop_height,
             policy=plan.policy,
             composition_enabled=plan.composition_profile_id is not None,
+            headroom_enabled=headroom_enabled,
             refinement_enabled=plan.refinement_profile_id is not None,
         )
 

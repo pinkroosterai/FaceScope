@@ -49,6 +49,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--runs", type=Path, default=Path("work/bench"), help="parent of run folders")
     run.add_argument("--name", help="run folder name (default: UTC time and set)")
     run.add_argument("--jobs", type=int, default=1, help="tasks in parallel (timing gets noisier)")
+    run.add_argument(
+        "--headroom-pair",
+        action="store_true",
+        help="benchmark only static headroom and the static composition baseline",
+    )
     run.add_argument("--model", type=Path, default=DEFAULT_MODEL)
     diff = sub.add_parser(
         "compare",
@@ -110,7 +115,12 @@ def _bench(args: argparse.Namespace) -> int:
     name = args.name or f"{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{scene_set.name}"
     try:
         status = bench.run_benchmark(
-            scene_set, scenes, args.runs / name, args.model, jobs=args.jobs
+            scene_set,
+            scenes,
+            args.runs / name,
+            args.model,
+            jobs=args.jobs,
+            headroom_pair=args.headroom_pair,
         )
     except bench.BenchError as exc:
         print(f"benchmark refused: {exc}", file=sys.stderr)

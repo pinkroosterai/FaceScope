@@ -20,6 +20,7 @@ class _Arguments(argparse.Namespace):
     destination: str
     model: Path
     detect_pillarbox: bool
+    static_headroom: bool
     processed_tag: str | None
 
 
@@ -34,6 +35,7 @@ def _help_formatter(prog: str) -> argparse.HelpFormatter:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="facescope",
+        usage="%(prog)s SOURCE DESTINATION --model PATH [OPTIONS]",
         allow_abbrev=False,
         formatter_class=_help_formatter,
         description="Convert local MKV, MP4 or AVI to verified 16:9 MKV without overwriting.",
@@ -63,6 +65,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--detect-pillarbox", action="store_true", help="remove side bars if samples agree"
+    )
+    parser.add_argument(
+        "--static-headroom",
+        action="store_true",
+        help="protect estimated headroom with a fixed crop",
     )
     parser.add_argument(
         "--processed-tag", metavar="KEY", help="write and verify the MKV tag KEY=1 (default: none)"
@@ -96,7 +103,10 @@ def _plan_and_replay(args: _Arguments, staged: Path) -> None:
     print("facescope: planning crop...", file=sys.stderr, flush=True)
     try:
         planning = plan_video(
-            args.source, model_path=args.model, detect_pillarbox=args.detect_pillarbox
+            args.source,
+            model_path=args.model,
+            detect_pillarbox=args.detect_pillarbox,
+            static_headroom=args.static_headroom,
         )
     except InspectionError as exc:
         raise _ConversionError(

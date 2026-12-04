@@ -21,6 +21,7 @@ class Contender(StrEnum):
     STATIC_COMPOSITION = "static+composition"
     AUTO = "auto"
     AUTO_FULL = "auto+composition+refine"
+    STATIC_HEADROOM = "static+headroom"
 
 
 class PlanConfig(StrEnum):
@@ -30,6 +31,7 @@ class PlanConfig(StrEnum):
     STATIC_COMPOSITION = "static+composition"
     AUTO = "auto"
     AUTO_FULL = "auto+composition+refine"
+    STATIC_HEADROOM = "static+headroom"
 
 
 CONFIG_CONTENDERS: dict[PlanConfig, tuple[Contender, ...]] = {
@@ -37,6 +39,7 @@ CONFIG_CONTENDERS: dict[PlanConfig, tuple[Contender, ...]] = {
     PlanConfig.STATIC_COMPOSITION: (Contender.STATIC_COMPOSITION,),
     PlanConfig.AUTO: (Contender.AUTO,),
     PlanConfig.AUTO_FULL: (Contender.AUTO_FULL,),
+    PlanConfig.STATIC_HEADROOM: (Contender.STATIC_HEADROOM,),
 }
 
 # plan_video keyword arguments per configuration, recorded in run manifests.
@@ -49,6 +52,12 @@ CONFIG_OPTIONS: dict[PlanConfig, dict[str, object]] = {
     },
     PlanConfig.AUTO: {"policy": "AUTO", "composition": False, "refine_motion": False},
     PlanConfig.AUTO_FULL: {"policy": "AUTO", "composition": True, "refine_motion": True},
+    PlanConfig.STATIC_HEADROOM: {
+        "policy": "STATIC_ONLY",
+        "composition": False,
+        "refine_motion": False,
+        "static_headroom": True,
+    },
 }
 
 
@@ -114,6 +123,7 @@ def plan_config(
         face_detector=face_detector,
         policy=PlanningPolicy[str(options["policy"])],
         composition=bool(options["composition"]),
+        static_headroom=bool(options.get("static_headroom")),
         refine_motion=bool(options["refine_motion"]),
     )
     times = tuple(result.inspected.frame_pts_times)

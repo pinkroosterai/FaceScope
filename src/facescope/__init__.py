@@ -75,6 +75,7 @@ from facescope.handoff import (
     load_crop_export_json,
     validate_crop_export,
 )
+from facescope.headroom import HeadroomDecision, HeadroomScore, review_headroom
 from facescope.inspection import (
     ChapterInfo,
     ColorInterpretation,
@@ -166,6 +167,8 @@ __all__ = [
     "FaceScopeError",
     "FrameCropPlan",
     "GridSpec",
+    "HeadroomDecision",
+    "HeadroomScore",
     "ImportanceWeights",
     "InspectedSource",
     "InspectionError",
@@ -247,6 +250,7 @@ __all__ = [
     "render_review_stills",
     "replay_crop_plan",
     "retained_vertical_fraction",
+    "review_headroom",
     "score_shot_observations",
     "select_crop_height",
     "select_output_raster",

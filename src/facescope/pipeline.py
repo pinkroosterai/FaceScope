@@ -26,11 +26,13 @@ from facescope.analysis import (
 from facescope.errors import InvalidCandidateError, PlanValidationError, SolverError
 from facescope.geometry import output_pixel_format, select_output_raster
 from facescope.handoff import FrameCropPlan, PlanningClip
+from facescope.headroom import refine_headroom_shot
 from facescope.inspection import InspectedSource, detect_active_columns, inspect_standalone_source
 from facescope.motion import DEFAULT_MOTION_PROFILE, MotionProfile
 from facescope.plan import (
     ACTIVE_BOUNDS_SCHEMA_VERSION,
     PLAN_SCHEMA_VERSION,
+    STATIC_HEADROOM_PROFILE_ID,
     CropPlan,
     CropReason,
     GridSpec,
@@ -254,6 +256,7 @@ def plan_video(
     motion_profile: MotionProfile | None = None,
     strict: bool = False,
     composition: bool = False,
+    static_headroom: bool = False,
     refine_motion: bool = False,
     detect_pillarbox: bool = False,
     max_frames: int | None = None,
@@ -274,6 +277,12 @@ def plan_video(
         raise PlanValidationError("strict must be a bool")
     if not isinstance(cast(object, composition), bool):
         raise PlanValidationError("composition must be a bool")
+    if not isinstance(cast(object, static_headroom), bool):
+        raise PlanValidationError("static_headroom must be a bool")
+    if static_headroom and (policy != PlanningPolicy.STATIC_ONLY or composition):
+        raise PlanValidationError(
+            "static_headroom requires static-only planning without composition"
+        )
     if not isinstance(cast(object, refine_motion), bool):
         raise PlanValidationError("refine_motion must be a bool")
     if refine_motion and policy != PlanningPolicy.AUTO:
@@ -337,8 +346,10 @@ def plan_video(
                 observations=observations,
                 weights=importance_weights,
             )
-            if composition or (refine_motion and can_consider_motion(shot)):
+            if static_headroom or composition or (refine_motion and can_consider_motion(shot)):
                 shot = _attach_eyes(shot, observations)
+            if static_headroom:
+                shot = refine_headroom_shot(shot, inspected.source_geometry)
             shots.append(shot)
             planning_seconds += time.perf_counter() - started
 
@@ -354,6 +365,7 @@ def plan_video(
         source_geometry=inspected.source_geometry,
         target=target,
         shots=tuple(shots),
+        composition_profile_id=STATIC_HEADROOM_PROFILE_ID if static_headroom else None,
     )
     if motion_profile is not None:
         plan = _apply_motion(plan, inspected, motion_profile, strict=strict, check=check)

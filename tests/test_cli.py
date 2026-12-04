@@ -97,6 +97,7 @@ def test_help_has_prerequisites_status_and_example(
     assert "facescope clip.mkv wide.mkv --model" in captured.out
     assert "FFmpeg and FFprobe" in captured.out and "YuNet weights" in captured.out
     assert "--detect-pillarbox" in captured.out and "--processed-tag KEY" in captured.out
+    assert "--static-headroom" in captured.out
     assert "0 success, 2 invalid invocation, 1 operation failed" in captured.out
 
 
@@ -131,6 +132,15 @@ def media(tmp_path: Path) -> tuple[Path, Path, Path]:
 def _args(media: tuple[Path, Path, Path]) -> tuple[str, str, str, str]:
     source, destination, model = media
     return str(source), str(destination), "--model", str(model)
+
+
+def test_cli_static_headroom_keeps_the_conversion_contract(media: tuple[Path, Path, Path]) -> None:
+    result = _run(*_args(media), "--static-headroom", mode="normal")
+    _, dest, _ = media
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{dest}\n"
+    assert dest.is_file()
+    _plain(result.stderr)
 
 
 def test_cli_writes_only_explicit_processed_marker(media: tuple[Path, Path, Path]) -> None:

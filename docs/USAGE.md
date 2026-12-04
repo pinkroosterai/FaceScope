@@ -40,6 +40,35 @@ output is not rolled back.
 | A source or verification error | Check the tool versions, source readability and [supported media limits](../README.md#supported-media-and-limitations). Do not use an unverified output. |
 | An unusable or occupied destination | Pick an unused name and check the parent directory's permissions, available space and hard-link support. |
 
+## Fixed headroom profile
+
+Pass `--static-headroom` to opt into preserving more of the visible head. The
+crop stays fixed within each detected shot. This profile uses the same face
+observations as the default planner. It estimates the crown when it has eye
+evidence; it does not detect hair or hats directly, recover anything outside
+the source, or add padding. Default framing is unchanged.
+
+For saved plans and per-shot decisions, use the Python API:
+
+```python
+from facescope import dump_plan_json, plan_video, review_headroom
+
+plan = plan_video("clip.mkv", model_path="models/face_detection_yunet_2023mar.onnx",
+                  static_headroom=True).plan
+for decision in review_headroom(plan):
+    if not decision.face_feasible or decision.head_feasible is False:
+        print(decision.shot_start, decision.baseline_top, decision.selected_top,
+              decision.selected)
+saved = dump_plan_json(plan)
+```
+
+`review_headroom` compares the applied row with the old static composition
+row. It reports whether each kind of protection fits on the aligned grid and
+separates face loss, eye evidence, estimated head loss and soft clearance.
+`head_feasible=None` means that no head estimate was available. This profile
+cannot be combined with `composition=True` or `PlanningPolicy.AUTO`. A saved
+plan can be loaded and replayed without running face detection again.
+
 ## Python library
 
 Use `plan_video` and `replay_crop_plan` for

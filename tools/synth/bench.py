@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from facescope import YUNET_MODEL_SHA256
-from tools.synth.contenders import CONFIG_CONTENDERS, CONFIG_OPTIONS, Contender, PlanConfig
+from tools.synth.contenders import CONFIG_CONTENDERS, CONFIG_OPTIONS, PlanConfig
 from tools.synth.scene import Scene
 from tools.synth.score import TRUTH_SCHEMA, TruthError, load_truth
 
@@ -119,9 +119,15 @@ def run_benchmark(
     model: Path,
     *,
     jobs: int = 1,
+    headroom_pair: bool = False,
     echo: Callable[[str], None] = print,
 ) -> str:
     """Plan and score every scene in every config; return the run's final status."""
+    configs = (
+        (PlanConfig.STATIC_COMPOSITION, PlanConfig.STATIC_HEADROOM)
+        if headroom_pair
+        else tuple(c for c in PlanConfig if c != PlanConfig.STATIC_HEADROOM)
+    )
     present = [s for s in scenes if (scene_set.clips / s.id / "truth.json").is_file()]
     missing = [s.id for s in scenes if s not in present]
     preflight(model, [scene_set.clips / s.id for s in present])
@@ -137,8 +143,8 @@ def run_benchmark(
         "facescope_version": version("facescope"),
         "model": {"path": str(model), "sha256": sha256(model)},
         "truth_schema": TRUTH_SCHEMA,
-        "contenders": [str(c) for c in Contender],
-        "configs": {str(k): v for k, v in CONFIG_OPTIONS.items()},
+        "contenders": [str(c) for config in configs for c in CONFIG_CONTENDERS[config]],
+        "configs": {str(c): CONFIG_OPTIONS[c] for c in configs},
         "scenes": [
             {
                 "id": s.id,
@@ -160,7 +166,7 @@ def run_benchmark(
     for scene_id in missing:
         echo(f"{scene_id}: not rendered; run: {_RENDER_HINT} {scene_id} --set {scene_set.name}")
 
-    tasks: list[tuple[Scene, PlanConfig]] = [(s, c) for s in present for c in PlanConfig]
+    tasks: list[tuple[Scene, PlanConfig]] = [(s, c) for s in present for c in configs]
 
     def task_outcome(task: tuple[Scene, PlanConfig]) -> dict[str, Any]:
         return _run_task(scene_set.clips / task[0].id, task[1], model)

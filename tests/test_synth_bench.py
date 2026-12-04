@@ -94,13 +94,30 @@ def test_complete_run_writes_manifest_results_cost_and_summary(
     assert manifest["schema"] == bench.RUN_SCHEMA and manifest["status"] == bench.COMPLETE
     assert [s["id"] for s in manifest["scenes"]] == ["a", "b"]
     assert manifest["model"]["sha256"] == bench.YUNET_MODEL_SHA256
-    assert manifest["contenders"] == [str(c) for c in Contender]
+    default = [str(c) for c in Contender if c != Contender.STATIC_HEADROOM]
+    assert manifest["contenders"] == default
     results = json.loads((run / "results" / "a.json").read_text("utf-8"))
-    assert set(results) == {str(c) for c in Contender}
+    assert set(results) == set(default)
     assert "peak_rss_kib" not in json.dumps(results)  # cost stays out of results
     assert (run / "cost" / "a.json").is_file()
     summary = (run / "summary.md").read_text("utf-8")
     assert "| center | 6/6 |" in summary and "Status **complete**" in summary
+
+
+def test_headroom_pair_does_not_run_motion_or_references(
+    tmp_path: Path, model: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clips = tmp_path / "clips"
+    _clip(clips, "a")
+    monkeypatch.setattr(bench, "_run_task", _fake_task(set()))
+    run = tmp_path / "pair"
+    assert (
+        bench.run_benchmark(_set(clips), [_scene("a")], run, model, headroom_pair=True, echo=_quiet)
+        == bench.COMPLETE
+    )
+    manifest = json.loads((run / "manifest.json").read_text("utf-8"))
+    assert manifest["contenders"] == ["static+composition", "static+headroom"]
+    assert manifest["configs"]["static+headroom"]["static_headroom"] is True
 
 
 def test_two_runs_give_identical_result_files(
